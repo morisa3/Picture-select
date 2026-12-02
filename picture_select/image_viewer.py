@@ -1,162 +1,299 @@
 # -*- coding: utf-8 -*-
-"""看圖元件：符合視窗 / 縮放 / 拖曳平移 / 預先載入快取。"""
-import math
+"""中央看圖元件：QGraphicsView 硬體加速縮放、拖曳平移、符合視窗、100%、預覽旋轉與快取。"""
 import os
 from collections import OrderedDict
 
-import tkinter as tk
-from tkinter import ttk
+from PIL import Image, ImageOps
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
+from PySide6.QtWidgets import (
+    QFrame,
+    QGraphicsPixmapItem,
+    QGraphicsScene,
+    QGraphicsView,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
-from PIL import Image, ImageOps, ImageTk
-
-from .config import IMAGE_CACHE_SIZE, MAX_IMAGE_SIDE
+from .config import COLOR_CANVAS, IMAGE_CACHE_SIZE, MAX_IMAGE_SIDE
 
 
-class ImageViewer(ttk.Frame):
-    def __init__(self, master, on_zoom_change=None):
-        super().__init__(master)
-        self.canvas = tk.Canvas(self, bg="#202124", highlightthickness=0, cursor="fleur")
-        self.canvas.pack(fill="both", expand=True)
-        self.on_zoom_change = on_zoom_change
-        self.cache = OrderedDict()
-        self.img = None
+def _pil_to_qpixmap(im: Image.Image) -> QPixmap:
+    """安全地將 Pillow Image 轉為 QPixmap（獨立擁有記憶體緩衝，避免懸空指標）。"""
+    if im.mode != "RGBA":
+        im = im.convert("RGBA")
+    data = im.tobytes("raw", "RGBA")
+    qimg = QImage(data, im.width, im.height, im.width * 4, QImage.Format_RGBA8888).copy()
+    return QPixmap.fromImage(qimg)
+
+
+class _PhotoGraphicsView(QGraphicsView):
+    zoom_changed = Signal(float, bool)  # (scale, is_fit)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ImageCanvas")
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self._pixmap_item = QGraphicsPixmapItem()
+        self._pixmap_item.setTransformationMode(Qt.SmoothTransformation)
+        self._scene.addItem(self._pixmap_item)
+
+        self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setBackgroundBrush(QColor(COLOR_CANVAS))
+
+        self._has_image = False
+        self._fit_mode = True
+        self._empty_text = "請在左側選擇照片"
+
+    def set_pixmap(self, pm: QPixmap | None, empty_text: str = ""):
+        if pm is None or pm.isNull():
+            self._has_image = False
+            self._pixmap_item.setPixmap(QPixmap())
+            self._scene.setSceneRect(QRectF())
+            self._empty_text = empty_text or "請在左側選擇照片"
+            self.viewport().update()
+            self.zoom_changed.emit(0.0, True)
+            return
+
+        self._has_image = True
+        self._empty_text = ""
+        self._pixmap_item.setPixmap(pm)
+        self._scene.setSceneRect(QRectF(pm.rect()))
+        self.fit_to_view()
+
+    def current_scale(self) -> float:
+        return self.transform().m11()
+
+    def fit_to_view(self):
+        if not self._has_image:
+            return
+        self._fit_mode = True
+        self.resetTransform()
+        rect = self._scene.sceneRect()
+        if not rect.isEmpty():
+            self.fitInView(rect, Qt.KeepAspectRatio)
+        self.zoom_changed.emit(self.current_scale(), True)
+
+    def zoom_by(self, factor: float):
+        if not self._has_image:
+            return
+        cur = self.current_scale()
+        nxt = max(0.05, min(cur * factor, 20.0))
+        real_factor = nxt / cur if cur else 1.0
+        self._fit_mode = False
+        self.scale(real_factor, real_factor)
+        self.zoom_changed.emit(self.current_scale(), False)
+
+    def toggle_actual(self, anchor_scene_pos=None):
+        if not self._has_image:
+            return
+        if self._fit_mode or abs(self.current_scale() - 1.0) > 0.02:
+            self._fit_mode = False
+            self.resetTransform()
+            if anchor_scene_pos is not None:
+                self.centerOn(anchor_scene_pos)
+            self.zoom_changed.emit(1.0, False)
+        else:
+            self.fit_to_view()
+
+    def wheelEvent(self, event):
+        if not self._has_image:
+            return
+        delta = event.angleDelta().y()
+        if delta != 0:
+            self.zoom_by(1.18 if delta > 0 else 1 / 1.18)
+            event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if self._has_image and event.button() == Qt.LeftButton:
+            pos = self.mapToScene(event.position().toPoint())
+            self.toggle_actual(pos)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._has_image and self._fit_mode:
+            self.fit_to_view()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._has_image and self._empty_text:
+            painter = QPainter(self.viewport())
+            painter.setPen(QColor("#94A3B8"))
+            font = painter.font()
+            font.setPointSize(11)
+            painter.setFont(font)
+            painter.drawText(self.viewport().rect(), Qt.AlignCenter, self._empty_text)
+            painter.end()
+
+
+class ImageViewer(QFrame):
+    prev_requested = Signal()
+    next_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("PanelCard")
+        self.cache: OrderedDict[str, QPixmap] = OrderedDict()
+        self._base_pixmap: QPixmap | None = None
+        self._rotation = 0
         self.path = None
-        self.scale = None   # None = 符合視窗
-        self.center = None  # 影像座標中的檢視中心
-        self._tk = None
-        self._drag = None
-        self._after = None
-        c = self.canvas
-        c.bind("<Configure>", lambda e: self._schedule())
-        c.bind("<ButtonPress-1>", self._drag_start)
-        c.bind("<B1-Motion>", self._drag_move)
-        c.bind("<Double-Button-1>", lambda e: self.toggle_actual(e.x, e.y))
-        c.bind("<MouseWheel>", lambda e: self.zoom_by(1.2 if e.delta > 0 else 1 / 1.2, e.x, e.y))
-        c.bind("<Button-4>", lambda e: self.zoom_by(1.2, e.x, e.y))
-        c.bind("<Button-5>", lambda e: self.zoom_by(1 / 1.2, e.x, e.y))
+        self._build()
 
-    # -- 載入 --------------------------------------------------------------
-    def _open(self, path):
+    def _build(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        # 上方資訊與看圖控制列
+        header = QWidget()
+        header.setObjectName("ViewerHeader")
+        header.setFixedHeight(40)
+        hlay = QHBoxLayout(header)
+        hlay.setContentsMargins(12, 4, 8, 4)
+        hlay.setSpacing(6)
+
+        self.name_label = QLabel("未選擇照片")
+        self.name_label.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
+        hlay.addWidget(self.name_label)
+
+        self.index_label = QLabel("")
+        self.index_label.setObjectName("MutedLabel")
+        hlay.addWidget(self.index_label)
+
+        self.used_badge = QLabel("")
+        self.used_badge.setObjectName("UsedBadge")
+        self.used_badge.hide()
+        hlay.addWidget(self.used_badge)
+
+        hlay.addStretch(1)
+
+        # 縮放與翻頁控制
+        def add_tool_btn(text, tip, slot, width=None):
+            b = QPushButton(text)
+            b.setProperty("variant", "icon")
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            if width:
+                b.setFixedWidth(width)
+            b.clicked.connect(slot)
+            hlay.addWidget(b)
+            return b
+
+        add_tool_btn("−", "縮小 (-)", lambda: self.zoom_by(1 / 1.25), 28)
+        self.zoom_btn = add_tool_btn("100%", "切換 100% 原寸 / 符合視窗 (雙擊圖片)", self.toggle_actual)
+        self.zoom_btn.setMinimumWidth(52)
+        add_tool_btn("＋", "放大 (+)", lambda: self.zoom_by(1.25), 28)
+        add_tool_btn("符合", "符合視窗大小 (0)", self.fit)
+        add_tool_btn("↻", "向右旋轉預覽 90° (R)", self.rotate_cw, 30)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.VLine)
+        sep.setStyleSheet("color: #DCE2EA;")
+        sep.setFixedHeight(18)
+        hlay.addWidget(sep)
+
+        add_tool_btn("◀ 上一張", "上一張照片 (← / A)", self.prev_requested.emit)
+        add_tool_btn("下一張 ▶", "下一張照片 (→ / D)", self.next_requested.emit)
+
+        lay.addWidget(header)
+
+        self.view = _PhotoGraphicsView()
+        self.view.zoom_changed.connect(self._on_zoom_changed)
+        lay.addWidget(self.view, 1)
+
+    def _on_zoom_changed(self, scale: float, is_fit: bool):
+        if scale <= 0:
+            self.zoom_btn.setText("—")
+        else:
+            self.zoom_btn.setText(f"{scale * 100:.0f}%")
+
+    # -- 資訊列更新 -------------------------------------------------------
+    def set_meta(self, filename: str | None, index: int, total: int, used_refs: list[str] | None = None):
+        if not filename:
+            self.name_label.setText("未選擇照片")
+            self.index_label.setText("")
+            self.used_badge.hide()
+            return
+        self.name_label.setText(filename)
+        self.index_label.setText(f"{index + 1} / {total}")
+        if used_refs:
+            self.used_badge.setText("✓ 已用於 " + "、".join(used_refs))
+            self.used_badge.show()
+        else:
+            self.used_badge.hide()
+
+    # -- 載入與快取 -------------------------------------------------------
+    def _open_pixmap(self, path: str) -> QPixmap:
         if path in self.cache:
             self.cache.move_to_end(path)
             return self.cache[path]
-        im = Image.open(path)
-        try:
-            im.draft("RGB", (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))  # JPEG 快速縮小解碼
-        except Exception:
-            pass
-        im = ImageOps.exif_transpose(im)
-        if im.mode not in ("RGB", "RGBA"):
-            im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
-        im.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-        self.cache[path] = im
+        with Image.open(path) as im:
+            try:
+                im.draft("RGB", (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+            except Exception:
+                pass
+            im = ImageOps.exif_transpose(im)
+            im.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+            pm = _pil_to_qpixmap(im)
+        self.cache[path] = pm
         while len(self.cache) > IMAGE_CACHE_SIZE:
             self.cache.popitem(last=False)
-        return im
+        return pm
 
-    def preload(self, path):
+    def preload(self, path: str):
+        if not path or path in self.cache:
+            return
         try:
-            self._open(path)
+            self._open_pixmap(path)
         except Exception:
             pass
 
-    def load(self, path):
-        self.path, self.scale, self.center = path, None, None
+    def load(self, path: str):
+        self.path = path
+        self._rotation = 0
         try:
-            self.img = self._open(path)
+            self._base_pixmap = self._open_pixmap(path)
         except Exception as exc:
-            self.img = None
-            self._message(f"無法開啟圖片\n{os.path.basename(path)}\n{exc}")
+            self._base_pixmap = None
+            self.view.set_pixmap(None, f"無法開啟圖片\n{os.path.basename(path)}\n{exc}")
             return
-        self.render()
+        self.view.set_pixmap(self._base_pixmap)
 
-    def clear(self, text="請在左側選擇照片"):
-        self.img = self.path = None
-        self._message(text)
+    def clear(self, message: str = "請在左側選擇照片"):
+        self.path = None
+        self._base_pixmap = None
+        self._rotation = 0
+        self.view.set_pixmap(None, message)
 
-    def _message(self, text):
-        self.canvas.delete("all")
-        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
-        self.canvas.create_text(w // 2, h // 2, text=text, fill="#9aa0a6", font=("", 14), justify="center")
-
-    # -- 繪製 --------------------------------------------------------------
-    def _schedule(self):
-        if self._after:
-            self.after_cancel(self._after)
-        self._after = self.after(30, self.render)
-
-    def current_scale(self):
-        if self.img is None:
-            return 1.0
-        if self.scale is not None:
-            return self.scale
-        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
-        return min(w / self.img.width, h / self.img.height)
-
-    def render(self):
-        self._after = None
-        if self.img is None:
-            if self.path is None:
-                self._message("請在左側選擇照片")
-            return
-        w, h = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
-        iw, ih = self.img.size
-        s = self.current_scale()
-        if self.scale is None or self.center is None:
-            self.center = [iw / 2, ih / 2]
-        x0, y0 = self.center[0] - w / (2 * s), self.center[1] - h / (2 * s)
-        bx0, by0 = max(0, int(x0)), max(0, int(y0))
-        bx1, by1 = min(iw, math.ceil(x0 + w / s)), min(ih, math.ceil(y0 + h / s))
-        self.canvas.delete("all")
-        if bx1 > bx0 and by1 > by0:  # 只裁切可見範圍再縮放，放大時也很快
-            region = self.img.crop((bx0, by0, bx1, by1))
-            size = (max(1, round((bx1 - bx0) * s)), max(1, round((by1 - by0) * s)))
-            region = region.resize(size, Image.NEAREST if s >= 3 else Image.BILINEAR)
-            self._tk = ImageTk.PhotoImage(region)
-            self.canvas.create_image(round((bx0 - x0) * s), round((by0 - y0) * s), image=self._tk, anchor="nw")
-        if self.on_zoom_change:
-            self.on_zoom_change(s, self.scale is None)
-
-    # -- 縮放 / 平移 --------------------------------------------------------
-    def zoom_by(self, factor, ex=None, ey=None):
-        if self.img is None:
-            return
-        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
-        if ex is None:
-            ex, ey = w / 2, h / 2
-        s = self.current_scale()
-        if self.center is None:
-            self.center = [self.img.width / 2, self.img.height / 2]
-        ns = min(max(s * factor, 0.02), 20)
-        ix = self.center[0] + (ex - w / 2) / s   # 游標下的影像點維持不動
-        iy = self.center[1] + (ey - h / 2) / s
-        self.center = [ix - (ex - w / 2) / ns, iy - (ey - h / 2) / ns]
-        self.scale = ns
-        self.render()
+    # -- 縮放與旋轉 -------------------------------------------------------
+    def zoom_by(self, factor: float):
+        self.view.zoom_by(factor)
 
     def fit(self):
-        self.scale = None
-        self.render()
+        self.view.fit_to_view()
 
-    def toggle_actual(self, ex=None, ey=None):
-        if self.img is None:
+    def toggle_actual(self):
+        self.view.toggle_actual()
+
+    def rotate_cw(self):
+        if self._base_pixmap is None:
             return
-        if self.scale is None or abs(self.scale - 1) > 1e-6:
-            self.zoom_by(1.0 / self.current_scale(), ex, ey)
+        self._rotation = (self._rotation + 90) % 360
+        if self._rotation == 0:
+            pm = self._base_pixmap
         else:
-            self.fit()
-
-    def _drag_start(self, e):
-        self.canvas.focus_set()
-        self._drag = (e.x, e.y)
-
-    def _drag_move(self, e):
-        if self.img is None or self._drag is None:
-            return
-        s = self.current_scale()
-        if self.scale is None:
-            self.scale = s
-        self.center[0] -= (e.x - self._drag[0]) / s
-        self.center[1] -= (e.y - self._drag[1]) / s
-        self._drag = (e.x, e.y)
-        self.render()
+            pm = self._base_pixmap.transformed(QTransform().rotate(self._rotation), Qt.SmoothTransformation)
+        self.view.set_pixmap(pm)

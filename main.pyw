@@ -17,16 +17,21 @@ def _report(msg):
             f.write(msg + "\n")
     except Exception:
         pass
+    text = msg[-1500:] + "\n\n(詳細內容已寫入 error.log)"
     try:
-        import tkinter as tk
-        from tkinter import messagebox
+        from PySide6.QtWidgets import QApplication, QMessageBox
 
-        r = tk.Tk()
-        r.withdraw()
-        messagebox.showerror("照片選取填表工具 - 啟動失敗", msg[-1500:] + "\n\n(詳細內容已寫入 error.log)")
-        r.destroy()
+        app = QApplication.instance() or QApplication(sys.argv)
+        QMessageBox.critical(None, "照片選取填表工具 - 啟動失敗", text)
+        return
     except Exception:
         pass
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, text, "照片選取填表工具 - 啟動失敗", 0x10)
+    except Exception:
+        sys.stderr.write(text + "\n")
 
 
 try:

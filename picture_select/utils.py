@@ -4,7 +4,6 @@ import datetime
 import os
 import re
 import string
-import tkinter as tk
 
 from openpyxl.utils import column_index_from_string
 
@@ -67,17 +66,6 @@ def cell_text(v):
 def stem(path):
     """檔名去掉路徑與副檔名。"""
     return os.path.splitext(os.path.basename(path))[0]
-
-
-def is_text_input(widget):
-    """焦點在輸入框時，單鍵快捷鍵不作用。"""
-    if isinstance(widget, str) or widget is None:
-        return True  # 內部元件 (例如下拉選單)
-    if isinstance(widget, (tk.Entry, tk.Spinbox)):
-        return True
-    if isinstance(widget, tk.Text):
-        return str(widget.cget("state")) == "normal"
-    return False
 
 
 def list_drives():

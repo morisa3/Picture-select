@@ -1,0 +1,214 @@
+# -*- coding: utf-8 -*-
+"""設定對話框（鎖定欄位與偏好）與快捷鍵說明對話框。"""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config import APP_TITLE, COLOR_ACCENT, COLOR_TEXT_MUTED, SHORTCUTS
+from .utils import col_index, parse_columns
+
+
+class SettingsDialog(QDialog):
+    """集中管理欄位鎖定、連號規則與備份/自動存檔偏好，保持主工具列乾淨不擁擠。"""
+
+    def __init__(self, current_values: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("欄位鎖定與偏好設定")
+        self.setMinimumWidth(420)
+        self._result = None
+        self._build(current_values)
+
+    def _build(self, v: dict):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+
+        # 區塊 1：Excel 欄位鎖定
+        g_col = QGroupBox("Excel 欄位鎖定與連號規則")
+        form = QFormLayout(g_col)
+        form.setLabelAlignment(Qt.AlignRight)
+        form.setSpacing(10)
+
+        self.header_spin = QSpinBox()
+        self.header_spin.setRange(1, 50)
+        self.header_spin.setMaximumWidth(110)
+        self.header_spin.setValue(int(v.get("header_row", 1)))
+        form.addRow("標題列號：", self.header_spin)
+
+        col_row = QHBoxLayout()
+        col_row.setSpacing(8)
+        self.far_edit = QLineEdit(str(v.get("far_col", "I")))
+        self.far_edit.setMaximumWidth(72)
+        self.far_edit.setPlaceholderText("例：I")
+        self.near_edit = QLineEdit(str(v.get("near_col", "J")))
+        self.near_edit.setMaximumWidth(72)
+        self.near_edit.setPlaceholderText("例：J")
+        col_row.addWidget(QLabel("遠照"))
+        col_row.addWidget(self.far_edit)
+        col_row.addSpacing(8)
+        col_row.addWidget(QLabel("近照"))
+        col_row.addWidget(self.near_edit)
+        col_row.addStretch(1)
+        form.addRow("鎖定欄位：", col_row)
+
+        self.offset_spin = QSpinBox()
+        self.offset_spin.setRange(-20, 20)
+        self.offset_spin.setMaximumWidth(110)
+        self.offset_spin.setValue(int(v.get("offset", 1)))
+        self.offset_spin.setPrefix("+") if self.offset_spin.value() > 0 else None
+        self.offset_spin.valueChanged.connect(
+            lambda val: self.offset_spin.setPrefix("+" if val > 0 else "")
+        )
+        form.addRow("近照連號差：", self.offset_spin)
+
+        self.show_cols_edit = QLineEdit(str(v.get("show_cols", "")))
+        self.show_cols_edit.setPlaceholderText("留空 = 顯示全部，例：A:F, I, J")
+        form.addRow("表格顯示欄位：", self.show_cols_edit)
+
+        hint = QLabel("提示：也可以直接在下方 Excel 表格的欄名上「按右鍵」快速鎖定遠照或近照欄。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
+        form.addRow("", hint)
+        lay.addWidget(g_col)
+
+        # 區塊 2：工作流程與存檔
+        g_opt = QGroupBox("工作流程與存檔選項")
+        opt_lay = QVBoxLayout(g_opt)
+        opt_lay.setSpacing(8)
+
+        self.chk_next_row = QCheckBox("填入後自動跳到 Excel 下一列")
+        self.chk_next_row.setChecked(bool(v.get("auto_next_row", True)))
+        opt_lay.addWidget(self.chk_next_row)
+
+        self.chk_next_img = QCheckBox("填入後自動跳下一張照片（缺失時會自動跳過近照）")
+        self.chk_next_img.setChecked(bool(v.get("auto_next_img", True)))
+        opt_lay.addWidget(self.chk_next_img)
+
+        self.chk_backup = QCheckBox("每次開啟後，第一次儲存前先備份原檔（強烈建議）")
+        self.chk_backup.setChecked(bool(v.get("backup", True)))
+        opt_lay.addWidget(self.chk_backup)
+
+        self.chk_autosave = QCheckBox("每次填入後自動存檔（不需手動按 Ctrl+S）")
+        self.chk_autosave.setChecked(bool(v.get("autosave", False)))
+        opt_lay.addWidget(self.chk_autosave)
+
+        lay.addWidget(g_opt)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("套用設定")
+        buttons.button(QDialogButtonBox.Ok).setProperty("variant", "primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def _on_accept(self):
+        far_str = self.far_edit.text().strip().upper()
+        near_str = self.near_edit.text().strip().upper()
+        show_str = self.show_cols_edit.text().strip()
+        try:
+            col_index(far_str)
+            col_index(near_str)
+            parse_columns(show_str)
+        except Exception:
+            QMessageBox.warning(
+                self,
+                APP_TITLE,
+                "欄位格式錯誤。\n遠照與近照請填入欄位字母（例如 I、J）；\n顯示欄位可留空或填 A:F, I, J。",
+            )
+            return
+        self._result = {
+            "header_row": self.header_spin.value(),
+            "far_col": far_str,
+            "near_col": near_str,
+            "offset": self.offset_spin.value(),
+            "show_cols": show_str,
+            "auto_next_row": self.chk_next_row.isChecked(),
+            "auto_next_img": self.chk_next_img.isChecked(),
+            "backup": self.chk_backup.isChecked(),
+            "autosave": self.chk_autosave.isChecked(),
+        }
+        self.accept()
+
+    def values(self) -> dict | None:
+        return self._result
+
+
+class HelpDialog(QDialog):
+    """快捷鍵說明視窗。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("快捷鍵說明")
+        self.setMinimumSize(480, 560)
+        self._build()
+
+    def _build(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 14)
+        lay.setSpacing(10)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setContentsMargins(4, 4, 8, 4)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
+
+        row = 0
+        for key, desc in SHORTCUTS:
+            if not desc:
+                sec = QLabel(key)
+                sec.setStyleSheet(
+                    f"font-size: 13px; font-weight: 700; color: {COLOR_ACCENT};"
+                    "padding-top: 8px; padding-bottom: 2px;"
+                )
+                grid.addWidget(sec, row, 0, 1, 2)
+            else:
+                k_lbl = QLabel(key)
+                k_lbl.setStyleSheet(
+                    "background-color: #F1F5F9; border: 1px solid #CBD5E1; border-radius: 4px;"
+                    "padding: 2px 8px; font-weight: 600; color: #0F172A;"
+                )
+                k_lbl.setAlignment(Qt.AlignCenter)
+                d_lbl = QLabel(desc)
+                d_lbl.setWordWrap(True)
+                grid.addWidget(k_lbl, row, 0, Qt.AlignLeft)
+                grid.addWidget(d_lbl, row, 1)
+            row += 1
+
+        scroll.setWidget(body)
+        lay.addWidget(scroll, 1)
+
+        note = QLabel("※ 游標位於輸入框時單鍵快捷鍵會自動暫停，避免打字誤觸；按 Esc 即可回到檔案清單。")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
+        lay.addWidget(note)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        close_btn = QPushButton("關閉")
+        close_btn.setProperty("variant", "primary")
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        lay.addLayout(foot)

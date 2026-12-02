@@ -77,6 +77,20 @@ class ExcelModel:
     def data_rows(self):
         return range(self.header_row + 1, len(self.data) + 1)
 
+    def progress_counts(self, far, near):
+        """回傳 (總列數, 已填列數, 遠近皆填列數, 僅填一欄列數)。"""
+        if not self.loaded:
+            return 0, 0, 0, 0
+        total = both = single = 0
+        for r in self.data_rows():
+            total += 1
+            f_val, n_val = bool(self.text(r, far)), bool(self.text(r, near))
+            if f_val and n_val:
+                both += 1
+            elif f_val or n_val:
+                single += 1
+        return total, both + single, both, single
+
     def used_names(self, far, near):
         """回傳 {照片名稱: ["第5列遠", ...]}。"""
         used = {}

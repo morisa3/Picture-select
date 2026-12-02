@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""常數、顏色、快捷鍵說明，以及設定檔讀寫。"""
+"""常數、配色、快捷鍵說明與設定檔讀寫。"""
 import json
 import os
 import sys
@@ -18,17 +18,36 @@ except ImportError:
     pass
 
 MAX_IMAGE_SIDE = 4000  # 載入時先縮到此尺寸，加速顯示
-IMAGE_CACHE_SIZE = 8
+IMAGE_CACHE_SIZE = 10
 
-COLOR_DONE_BOTH = "#d4f0d4"  # 遠照+近照都有 (缺失)
-COLOR_DONE_FAR = "#dbe7ff"   # 只有遠照 (良好/無法檢測)
-COLOR_USED_FILE = "#1a7f37"  # 已填入 Excel 的照片
-COLOR_ERROR = "#c5221f"
-COLOR_WARN = "#e37400"
-COLOR_ACCENT = "#0b57d0"
+# 語意配色 (現代淺色介面 + 深色看圖畫布)
+COLOR_BG = "#F3F5F8"
+COLOR_SURFACE = "#FFFFFF"
+COLOR_SURFACE_ALT = "#F8FAFC"
+COLOR_BORDER = "#DCE2EA"
+COLOR_TEXT = "#1E293B"
+COLOR_TEXT_MUTED = "#64748B"
+
+COLOR_ACCENT = "#2563EB"
+COLOR_ACCENT_HOVER = "#1D4ED8"
+COLOR_ACCENT_SOFT = "#EFF6FF"
+
+COLOR_SUCCESS = "#059669"
+COLOR_SUCCESS_HOVER = "#047857"
+COLOR_SUCCESS_SOFT = "#ECFDF5"
+
+COLOR_DONE_BOTH = "#E7F6EC"   # 遠照+近照都有 (缺失)
+COLOR_DONE_FAR = "#EAF2FF"    # 只有遠照 (良好/無法檢測)
+COLOR_ROW_SELECT = "#D6E6FF"  # 選取列背景 (高對比易讀)
+COLOR_USED_FILE = "#047857"   # 已填入 Excel 的照片
+COLOR_ERROR = "#DC2626"
+COLOR_WARN = "#D97706"
+COLOR_CANVAS = "#181A1F"
 
 DEFAULTS = {
-    "geometry": "1500x900",
+    "win_w": 1440,
+    "win_h": 880,
+    "win_maximized": False,
     "folder": "",
     "excel": "",
     "sheet": "",
@@ -41,34 +60,38 @@ DEFAULTS = {
     "auto_next_img": True,
     "backup": True,
     "autosave": False,
-    "left_w": 280,
-    "right_w": 340,
-    "view_ratio": 0.6,
+    "left_w": 250,
+    "right_w": 295,
+    "top_ratio": 0.62,
 }
 
 SHORTCUTS = [
-    ("瀏覽", ""),
+    ("照片瀏覽", ""),
     ("← / →  或  A / D", "上一張 / 下一張照片"),
     ("Home / End", "第一張 / 最後一張照片"),
-    ("Enter / 雙擊", "進入資料夾"),
-    ("Backspace / Alt+↑", "回上一層資料夾"),
-    ("Ctrl+F", "篩選檔名 (Esc 離開輸入框)"),
-    ("+ / - / 滾輪", "放大 / 縮小 (拖曳可平移)"),
-    ("0 / 雙擊圖片", "符合視窗 / 100%"),
-    ("Excel 列", ""),
+    ("Enter / 雙擊資料夾", "進入子資料夾"),
+    ("Backspace / Alt+↑", "返回上一層資料夾"),
+    ("Alt+←", "回到上一個瀏覽位置"),
+    ("Ctrl+F", "篩選檔名（Esc 回到清單）"),
+    ("Ctrl+L", "聚焦路徑列（可貼上路徑按 Enter）"),
+    ("+ / - / 滾輪", "放大 / 縮小（左鍵拖曳平移）"),
+    ("0 / 雙擊圖片", "符合視窗 / 切換 100%"),
+    ("R", "向右旋轉預覽 90°"),
+    ("Excel 列導覽", ""),
     ("W / S", "上一列 / 下一列"),
     ("U", "跳到下一個未填的列"),
-    ("填入", ""),
-    ("Space", "缺失：遠照=本張，近照=連號，並跳下一列"),
-    ("G", "良好/無法檢測：只填遠照，並跳下一列"),
-    ("F", "只填遠照 (目前照片)"),
-    ("N", "只填近照 (目前照片)"),
-    ("L", "連號：依遠照值 ± 連號差 填入近照"),
-    ("Delete", "清除本列 遠照/近照"),
-    ("Ctrl+Z", "復原"),
-    ("檔案", ""),
+    ("填入與編輯", ""),
+    ("Space", "缺失：遠照 = 本張，近照 = 連號"),
+    ("G", "良好 / 無法檢測：只填遠照（清除近照）"),
+    ("F", "只填遠照（目前照片）"),
+    ("N", "只填近照（目前照片）"),
+    ("L", "填入連號：依遠照值 ± 連號差 填入近照"),
+    ("Delete", "清除本列遠照與近照"),
+    ("Ctrl+Z", "復原上一步"),
+    ("檔案與系統", ""),
     ("Ctrl+O", "開啟 Excel"),
     ("Ctrl+S", "儲存 Excel"),
+    ("Ctrl+,", "開啟欄位與偏好設定"),
     ("F5", "重新整理資料夾"),
     ("F1", "顯示快捷鍵說明"),
 ]
@@ -82,7 +105,9 @@ class Config(dict):
         self.path = path
         try:
             with open(path, encoding="utf-8") as f:
-                self.update(json.load(f))
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.update(data)
         except Exception:
             pass
 

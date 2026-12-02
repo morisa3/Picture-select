@@ -1,140 +1,225 @@
 # -*- coding: utf-8 -*-
-"""主視窗：組合各元件，並負責「填入 / 復原 / 儲存」等流程。"""
+"""主視窗 (PySide6)：上下分層版型（上：檔案瀏覽 + 看圖 + 精簡操作區；下：全寬 Excel 表格）。"""
 import datetime
 import os
 
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from openpyxl.utils import get_column_letter
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QSplitter,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
 
-from . import keybindings
-from .config import APP_TITLE, COLOR_ACCENT, COLOR_ERROR, COLOR_WARN, Config
+from .config import APP_TITLE, COLOR_ERROR, COLOR_SUCCESS, COLOR_TEXT_MUTED, COLOR_WARN, Config
+from .dialogs import HelpDialog, SettingsDialog
 from .excel_model import ExcelModel
 from .excel_table import ExcelTable
 from .file_browser import FileBrowser
-from .help_dialog import show_help
 from .image_viewer import ImageViewer
+from .keybindings import ShortcutFilter
 from .ops_panel import OpsPanel
 from .toolbar import Toolbar
 from .utils import col_index, parse_columns, shift_number
 
 
-class App:
-    def __init__(self, root, config=None):
-        self.root = root
+class MainWindow(QMainWindow):
+    def __init__(self, config=None, auto_restore: bool = True):
+        super().__init__()
         self.cfg = config or Config()
         self.model = ExcelModel()
         self.undo_stack = []
         self.used = {}
         self.backup_done = False
-        self.far, self.near = col_index(self.cfg["far_col"]), col_index(self.cfg["near_col"])
 
-        root.title(APP_TITLE)
-        root.geometry(self.cfg["geometry"])
-        root.minsize(1000, 600)
-        self.status_var = tk.StringVar(value="就緒。按 F1 查看快捷鍵。")
-        self.img_info_var = tk.StringVar()
-        self.zoom_var = tk.StringVar()
-        self.opts = {k: tk.BooleanVar(value=self.cfg[k])
-                     for k in ("auto_next_row", "auto_next_img", "backup", "autosave")}
+        self.far = col_index(self.cfg.get("far_col", "I"))
+        self.near = col_index(self.cfg.get("near_col", "J"))
+        self.offset = int(self.cfg.get("offset", 1))
+        self.header_row = max(1, int(self.cfg.get("header_row", 1)))
+        self.show_cols_spec = str(self.cfg.get("show_cols", ""))
+        self.opts = {
+            k: bool(self.cfg.get(k, default))
+            for k, default in (
+                ("auto_next_row", True),
+                ("auto_next_img", True),
+                ("backup", True),
+                ("autosave", False),
+            )
+        }
+
+        self.setWindowTitle(APP_TITLE)
+        self.resize(int(self.cfg.get("win_w", 1440)), int(self.cfg.get("win_h", 880)))
+        self.setMinimumSize(1024, 640)
 
         self._build_ui()
-        keybindings.bind_all(self)
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-        root.after(50, self._place_sashes)
-        root.after(100, self._restore_session)
+        self._connect_signals()
+        self._sync_ui_from_settings()
 
-    # ================================================================ 介面
+        # 安裝全域快捷鍵過濾器
+        self._shortcut_filter = ShortcutFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._shortcut_filter)
+
+        if self.cfg.get("win_maximized"):
+            self.showMaximized()
+
+        QTimer.singleShot(0, self._apply_initial_splitters)
+        if auto_restore:
+            QTimer.singleShot(60, self._restore_session)
+
+    # ================================================================ 介面建立
     def _build_ui(self):
-        style = ttk.Style()
-        style.configure("Big.TLabel", font=("", 16, "bold"))
-        style.configure("Name.TLabel", font=("", 13, "bold"), foreground=COLOR_ACCENT)
-        style.configure("Accent.TButton", font=("", 11, "bold"), padding=6)
-        style.configure("Treeview", rowheight=24)
+        root = QWidget()
+        self.setCentralWidget(root)
+        root_lay = QVBoxLayout(root)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
 
-        self.toolbar = Toolbar(self.root, self.cfg, {
-            "open": self.open_excel, "save": self.save_excel, "apply": self.apply_settings,
-            "sheet": self.load_sheet, "help": self.show_help})
-        self.toolbar.pack(fill="x")
+        self.toolbar = Toolbar()
+        root_lay.addWidget(self.toolbar)
 
-        status = ttk.Frame(self.root)
-        status.pack(fill="x", side="bottom")
-        self.status_label = ttk.Label(status, textvariable=self.status_var, anchor="w")
-        self.status_label.pack(side="left", fill="x", expand=True, padx=6, pady=2)
-        self.dirty_label = ttk.Label(status, text="", foreground=COLOR_ERROR)
-        self.dirty_label.pack(side="right", padx=6)
+        # 工作區外距
+        workspace = QWidget()
+        ws_lay = QVBoxLayout(workspace)
+        ws_lay.setContentsMargins(8, 8, 8, 6)
+        ws_lay.setSpacing(0)
 
-        self.main_pane = ttk.PanedWindow(self.root, orient="horizontal")
-        self.main_pane.pack(fill="both", expand=True, padx=4, pady=(0, 2))
+        # 上下分隔：上方（左瀏覽 | 中看圖 | 右操作） + 下方（全寬 Excel 表格）
+        self.vert_split = QSplitter(Qt.Vertical)
+        self.vert_split.setChildrenCollapsible(False)
 
-        # 左：檔案瀏覽
-        self.browser = FileBrowser(self.main_pane, on_image_change=self._on_image_change,
-                                   on_status=self.set_status)
-        self.main_pane.add(self.browser, weight=0)
+        self.top_split = QSplitter(Qt.Horizontal)
+        self.top_split.setChildrenCollapsible(False)
 
-        # 中：看圖 + 表格
-        self.center_pane = ttk.PanedWindow(self.main_pane, orient="vertical")
-        self.main_pane.add(self.center_pane, weight=1)
-        viewer_frame = ttk.Frame(self.center_pane)
-        self._build_viewer_bar(viewer_frame)
-        self.viewer = ImageViewer(viewer_frame, on_zoom_change=lambda s, fit: self.zoom_var.set(f"{s * 100:.0f}%"))
-        self.viewer.pack(fill="both", expand=True)
-        self.center_pane.add(viewer_frame, weight=3)
-        self.table = ExcelTable(self.center_pane, on_row_change=self._on_row_change)
-        self.center_pane.add(self.table, weight=2)
+        self.browser = FileBrowser()
+        self.browser.setMinimumWidth(210)
+        self.viewer = ImageViewer()
+        self.viewer.setMinimumWidth(360)
+        self.ops = OpsPanel()
 
-        # 右：操作區
-        o = self.opts
-        self.ops = OpsPanel(self.main_pane, actions={
-            "defect": self.act_defect, "good": self.act_good, "far": self.act_far, "near": self.act_near,
-            "seq": self.act_seq, "clear": self.act_clear, "prev_row": self.table.prev,
-            "next_row": self.table.next, "next_empty": self.next_empty_row, "undo": self.undo,
-        }, options=[
-            ("填入後自動跳下一列", o["auto_next_row"]),
-            ("填入後自動跳下一張照片 (缺失會跳過近照)", o["auto_next_img"]),
-            ("第一次儲存前先備份原檔", o["backup"]),
-            ("每次填入後自動存檔", o["autosave"]),
-        ])
-        self.main_pane.add(self.ops, weight=0)
+        self.top_split.addWidget(self.browser)
+        self.top_split.addWidget(self.viewer)
+        self.top_split.addWidget(self.ops)
+        self.top_split.setStretchFactor(0, 0)
+        self.top_split.setStretchFactor(1, 1)
+        self.top_split.setStretchFactor(2, 0)
+
+        self.table = ExcelTable()
+        self.table.setMinimumHeight(180)
+
+        self.vert_split.addWidget(self.top_split)
+        self.vert_split.addWidget(self.table)
+        self.vert_split.setStretchFactor(0, 3)
+        self.vert_split.setStretchFactor(1, 2)
+
+        ws_lay.addWidget(self.vert_split, 1)
+        root_lay.addWidget(workspace, 1)
+
+        # 底部狀態列
+        sb = QStatusBar()
+        sb.setSizeGripEnabled(False)
+        self.setStatusBar(sb)
+
+        self.status_label = QLabel("就緒。按 Ctrl+O 開啟 Excel，或按 F1 查看快捷鍵。")
+        self.status_label.setContentsMargins(8, 0, 8, 0)
+        sb.addWidget(self.status_label, 1)
+
+        self.autosave_label = QLabel("")
+        self.autosave_label.setContentsMargins(6, 0, 6, 0)
+        sb.addPermanentWidget(self.autosave_label)
+
+        self.dirty_label = QLabel("")
+        self.dirty_label.setContentsMargins(6, 0, 10, 0)
+        sb.addPermanentWidget(self.dirty_label)
+
+    def _connect_signals(self):
+        self.toolbar.open_clicked.connect(self.open_excel)
+        self.toolbar.save_clicked.connect(self.save_excel)
+        self.toolbar.sheet_changed.connect(self.load_sheet)
+        self.toolbar.settings_clicked.connect(self.open_settings)
+        self.toolbar.help_clicked.connect(self.show_help)
+
+        self.browser.image_changed.connect(self._on_image_change)
+        self.browser.status_message.connect(lambda m, err: self.set_status(m, error=err))
+
+        self.viewer.prev_requested.connect(self.browser.prev_image)
+        self.viewer.next_requested.connect(self.browser.next_image)
+
+        self.table.row_changed.connect(self._on_row_change)
+        self.table.lock_column_requested.connect(self._on_lock_column_requested)
+
+        self.ops.defect_clicked.connect(self.act_defect)
+        self.ops.good_clicked.connect(self.act_good)
+        self.ops.far_clicked.connect(self.act_far)
+        self.ops.near_clicked.connect(self.act_near)
+        self.ops.seq_clicked.connect(self.act_seq)
+        self.ops.clear_clicked.connect(self.act_clear)
+        self.ops.prev_row_clicked.connect(self.table.prev_row)
+        self.ops.next_row_clicked.connect(self.table.next_row)
+        self.ops.next_empty_clicked.connect(self.next_empty_row)
+        self.ops.undo_clicked.connect(self.undo)
+        self.ops.auto_next_row_toggled.connect(lambda v: self._set_opt("auto_next_row", v))
+        self.ops.auto_next_img_toggled.connect(lambda v: self._set_opt("auto_next_img", v))
+
+    def _apply_initial_splitters(self):
+        total_w = max(self.top_split.width(), self.width() - 16)
+        left_w = max(210, min(int(self.cfg.get("left_w", 250)), int(total_w * 0.30)))
+        right_w = max(275, min(int(self.cfg.get("right_w", 295)), int(total_w * 0.32)))
+        center_w = max(360, total_w - left_w - right_w)
+        self.top_split.setSizes([left_w, center_w, right_w])
+
+        total_h = max(self.vert_split.height(), self.height() - 90)
+        ratio = float(self.cfg.get("top_ratio", 0.60))
+        ratio = max(0.35, min(ratio, 0.78))
+        top_h = int(total_h * ratio)
+        self.vert_split.setSizes([top_h, max(180, total_h - top_h)])
+
+    def _sync_ui_from_settings(self):
+        far_letter = get_column_letter(self.far)
+        near_letter = get_column_letter(self.near)
+        self.toolbar.set_lock_summary(far_letter, near_letter, self.offset, self.show_cols_spec)
         self.ops.set_columns(self.far, self.near)
+        self.ops.set_options(self.opts["auto_next_row"], self.opts["auto_next_img"])
+        self._update_autosave_badge()
 
-    def _build_viewer_bar(self, parent):
-        bar = ttk.Frame(parent)
-        bar.pack(fill="x")
-        v = lambda: self.viewer  # noqa: E731  (viewer 在之後才建立)
-        for text, cmd in (("下一張 ▶", lambda: self.browser.next()), ("◀ 上一張", lambda: self.browser.prev()),
-                          ("＋", lambda: v().zoom_by(1.25)), ("－", lambda: v().zoom_by(1 / 1.25)),
-                          ("100%", lambda: v().toggle_actual()), ("符合視窗", lambda: v().fit())):
-            ttk.Button(bar, text=text, command=cmd, width=len(text) + 2, takefocus=0).pack(side="right", padx=1)
-        ttk.Label(bar, textvariable=self.zoom_var, width=7, anchor="e").pack(side="right", padx=4)
-        ttk.Label(bar, textvariable=self.img_info_var, style="Name.TLabel").pack(side="left", padx=4)
+    def _set_opt(self, key: str, value: bool):
+        self.opts[key] = bool(value)
 
-    def _place_sashes(self):
-        """初始分隔線位置 (記憶上次大小)。"""
-        self.root.update_idletasks()
-        w, h = self.main_pane.winfo_width(), self.center_pane.winfo_height()
-        if w < 900 or h < 200:
-            self.root.after(50, self._place_sashes)
-            return
-        self.main_pane.sashpos(0, self.cfg["left_w"])
-        self.main_pane.sashpos(1, w - self.cfg["right_w"])
-        self.center_pane.sashpos(0, int(h * self.cfg["view_ratio"]))
+    def _update_autosave_badge(self):
+        if self.opts["autosave"]:
+            self.autosave_label.setText("● 自動存檔已開啟")
+            self.autosave_label.setStyleSheet(f"color: {COLOR_SUCCESS}; font-size: 12px; font-weight: 600;")
+        else:
+            self.autosave_label.setText("")
 
-    # ================================================================ 事件
+    # ================================================================ 啟動還原
     def _restore_session(self):
-        folder = self.cfg["folder"]
-        self.browser.open_folder(folder if folder and os.path.isdir(folder) else os.path.expanduser("~"))
-        if self.cfg["excel"] and os.path.isfile(self.cfg["excel"]):
-            self.open_excel(self.cfg["excel"], sheet=self.cfg["sheet"])
+        folder = self.cfg.get("folder", "")
+        self.browser.open_folder(
+            folder if folder and os.path.isdir(folder) else os.path.expanduser("~"),
+            record_history=False,
+        )
+        excel_path = self.cfg.get("excel", "")
+        if excel_path and os.path.isfile(excel_path):
+            self.open_excel(excel_path, sheet=self.cfg.get("sheet", ""))
         self.browser.focus_list()
 
-    def _on_image_change(self, path, message=None):
+    # ================================================================ 照片與列事件
+    def _on_image_change(self, path, message=""):
         if path:
             self.viewer.load(path)
             nxt = self.browser.neighbor_path(1)
             if nxt:
-                self.root.after(150, lambda: self.viewer.preload(nxt))
+                QTimer.singleShot(120, lambda p=nxt: self.viewer.preload(p))
         else:
-            self.viewer.clear(message or "")
+            self.viewer.clear(message or "請在左側選擇照片")
         self._update_image_info()
 
     def _on_row_change(self, row):
@@ -143,68 +228,107 @@ class App:
     def _update_image_info(self):
         name = self.browser.current_name()
         if name is None:
-            self.img_info_var.set("")
-            self.ops.show_names(None, None, None)
+            self.viewer.set_meta(None, 0, 0, None)
+            self.ops.show_preview_names(None, None, None)
             return
         b = self.browser
-        extra = "   ✔ 已使用：" + "、".join(self.used[name]) if name in self.used else ""
-        self.img_info_var.set(f"{os.path.basename(b.current_path())}   ({b.index + 1}/{len(b.images)}){extra}")
-        nxt = shift_number(name, self.toolbar.offset())
-        self.ops.show_names(name, nxt, None if nxt is None else b.find(nxt) >= 0)
+        self.viewer.set_meta(
+            os.path.basename(b.current_path()),
+            b.index,
+            len(b.images),
+            self.used.get(name),
+        )
+        nxt = shift_number(name, self.offset)
+        self.ops.show_preview_names(name, nxt, None if nxt is None else b.find(nxt) >= 0)
 
-    # ================================================================ Excel
+    # ================================================================ Excel 載入與設定
     def open_excel(self, path=None, sheet=None):
         if not self._confirm_discard():
             return
         if not path:
-            path = filedialog.askopenfilename(
-                title="開啟 Excel",
-                initialdir=os.path.dirname(self.model.path or "") or self.browser.cwd or None,
-                filetypes=[("Excel 活頁簿", "*.xlsx *.xlsm"), ("所有檔案", "*.*")])
+            start = os.path.dirname(self.model.path or "") or self.browser.cwd or os.path.expanduser("~")
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "開啟 Excel",
+                start,
+                "Excel 活頁簿 (*.xlsx *.xlsm);;所有檔案 (*.*)",
+            )
             if not path:
                 return
         try:
             self.model.load(path)
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"無法開啟 Excel：\n{exc}")
+            QMessageBox.critical(self, APP_TITLE, f"無法開啟 Excel：\n{exc}")
             return
+
         self.backup_done = False
         self.undo_stack.clear()
-        self.toolbar.set_file(self.model.filename, self.model.sheet_names)
-        if sheet not in self.model.sheet_names:
-            sheet = self.model.sheet_names[0]
-        self.toolbar.sheet_var.set(sheet)
-        self.load_sheet()
+        self.ops.set_undo_enabled(False)
+
+        sheets = self.model.sheet_names
+        target_sheet = sheet if sheet in sheets else (sheets[0] if sheets else "")
+        self.toolbar.set_file(self.model.filename, self.model.path, sheets, target_sheet)
+        if target_sheet:
+            self.load_sheet(target_sheet)
         self._update_dirty()
         self.set_status(f"已開啟 {path}")
 
-    def load_sheet(self):
-        if not self.model.loaded:
+    def load_sheet(self, sheet_name: str):
+        if not self.model.loaded or not sheet_name:
             return
         try:
-            self.model.select_sheet(self.toolbar.sheet_var.get())
+            self.model.select_sheet(sheet_name)
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"無法讀取工作表：\n{exc}")
+            QMessageBox.critical(self, APP_TITLE, f"無法讀取工作表：\n{exc}")
             return
-        self.apply_settings()
+        self._apply_table_settings()
 
-    def apply_settings(self):
-        t = self.toolbar.values()
-        try:
-            far, near = col_index(t["far_col"]), col_index(t["near_col"])
-            show = parse_columns(t["show_cols"])
-        except Exception:
-            messagebox.showerror(APP_TITLE, "欄位設定格式錯誤。\n遠照/近照請填欄位字母 (例: I、J)；\n"
-                                            "顯示欄位例：A:F,I,J (空白=全部)")
-            return
-        self.far, self.near = far, near
-        self.ops.set_columns(far, near)
+    def _apply_table_settings(self):
+        self._sync_ui_from_settings()
+        show = parse_columns(self.show_cols_spec)
         if self.model.loaded:
-            self.model.header_row = max(1, t["header_row"])
-            self.model.ensure_size(self.model.header_row, max(far, near))
-            self.table.build(self.model, show, far, near)
+            self.model.header_row = self.header_row
+            self.model.ensure_size(self.model.header_row, max(self.far, self.near))
+            self.table.build(self.model, show, self.far, self.near)
         self._rebuild_used()
-        self.table.tree.focus_set()
+
+    def open_settings(self):
+        cur = {
+            "header_row": self.header_row,
+            "far_col": get_column_letter(self.far),
+            "near_col": get_column_letter(self.near),
+            "offset": self.offset,
+            "show_cols": self.show_cols_spec,
+            **self.opts,
+        }
+        dlg = SettingsDialog(cur, self)
+        if dlg.exec() and dlg.values():
+            v = dlg.values()
+            self.header_row = max(1, int(v["header_row"]))
+            self.far = col_index(v["far_col"])
+            self.near = col_index(v["near_col"])
+            self.offset = int(v["offset"])
+            self.show_cols_spec = v["show_cols"]
+            for k in ("auto_next_row", "auto_next_img", "backup", "autosave"):
+                self.opts[k] = bool(v[k])
+            self._apply_table_settings()
+            self.set_status(
+                f"已套用設定：遠照 {get_column_letter(self.far)} 欄、近照 {get_column_letter(self.near)} 欄、連號差 {self.offset:+d}"
+            )
+
+    def _on_lock_column_requested(self, role: str, col: int):
+        if role == "far":
+            if col == self.near:
+                self.near = self.far
+            self.far = col
+        else:
+            if col == self.far:
+                self.far = self.near
+            self.near = col
+        self._apply_table_settings()
+        self.set_status(
+            f"已更新鎖定欄位：遠照 {get_column_letter(self.far)} 欄 · 近照 {get_column_letter(self.near)} 欄"
+        )
 
     def _rebuild_used(self):
         self.used = self.model.used_names(self.far, self.near) if self.model.loaded else {}
@@ -214,60 +338,70 @@ class App:
     def next_empty_row(self):
         result = self.table.next_empty()
         if result == "wrapped":
-            self.set_status("已從頭開始搜尋未填列")
+            self.set_status("已從頭搜尋下一個未填列")
         elif result == "none" and self.model.loaded:
-            self.set_status("所有列的遠照欄都已填寫 🎉")
+            self.set_status("所有列的遠照欄都已填寫完成")
 
     # ================================================================ 填入動作
-    def _ready(self, need_image=True):
+    def _ready(self, need_image: bool = True) -> bool:
         if not self.model.loaded:
             self.set_status("請先開啟 Excel (Ctrl+O)", error=True)
         elif self.table.current_row is None:
-            self.set_status("請先在表格中選擇要填寫的列", error=True)
+            self.set_status("請先在下方表格中選擇要填寫的列", error=True)
         elif need_image and self.browser.current_name() is None:
-            self.set_status("請先選擇一張照片", error=True)
+            self.set_status("請先在左側選擇一張照片", error=True)
         else:
             return True
         return False
 
-    def _write(self, changes, msg, advance_row=False, image_step=0, warn=False):
-        """changes: [(row, col, value)]，視為一個可復原的動作。"""
+    def _write(self, changes, msg: str, advance_row: bool = False, image_step: int = 0, warn: bool = False):
+        """changes: [(row, col, value)]，視為單一可復原步驟。"""
         try:
             group = self.model.apply(changes)
         except ValueError as exc:
-            messagebox.showerror(APP_TITLE, str(exc))
+            QMessageBox.critical(self, APP_TITLE, str(exc))
             return
+
         self.undo_stack.append(group)
         del self.undo_stack[:-200]
+        self.ops.set_undo_enabled(True)
+
         for r in {r for r, _, _ in changes}:
             self.table.refresh_row(r)
         self._rebuild_used()
         self._on_row_change(self.table.current_row)
         self._update_dirty()
         self.set_status(msg, warn=warn)
-        if self.opts["autosave"].get():
+
+        if self.opts["autosave"]:
             self.save_excel(quiet=True)
-        if advance_row and self.opts["auto_next_row"].get():
-            self.table.next()
-        if image_step and self.opts["auto_next_img"].get():
-            self.browser.show(self.browser.index + image_step)
+        if advance_row and self.opts["auto_next_row"]:
+            self.table.next_row()
+        if image_step and self.opts["auto_next_img"]:
+            self.browser.show_image(self.browser.index + image_step)
 
     def act_defect(self):
         """缺失：遠照 = 目前照片，近照 = 連號照片。"""
         if not self._ready():
             return
         name = self.browser.current_name()
-        nxt = shift_number(name, self.toolbar.offset())
+        nxt = shift_number(name, self.offset)
         if nxt is None:
-            self.set_status("檔名沒有數字，無法產生連號；請改用 F / N 分別填入", error=True)
+            self.set_status("檔名沒有數字，無法自動產生連號；請改用 F / N 分別填入", error=True)
             return
-        r, idx = self.table.current_row, self.browser.find(nxt)
+        r = self.table.current_row
+        idx = self.browser.find(nxt)
         cur = self.browser.index
-        step = (idx - cur + 1) if idx > cur else 1  # 跳過近照
+        step = (idx - cur + 1) if idx > cur else 1
         warn = idx < 0
-        self._write([(r, self.far, name), (r, self.near, nxt)],
-                    f"第 {r} 列 缺失 → 遠照 {name}，近照 {nxt}" + ("  ⚠ 資料夾中找不到近照檔案，請確認" if warn else ""),
-                    advance_row=True, image_step=step, warn=warn)
+        self._write(
+            [(r, self.far, name), (r, self.near, nxt)],
+            f"第 {r} 列 缺失 → 遠照 {name}，近照 {nxt}"
+            + ("  ⚠ 資料夾中找不到近照檔案，請確認" if warn else ""),
+            advance_row=True,
+            image_step=step,
+            warn=warn,
+        )
 
     def act_good(self):
         """良好 / 無法檢測：只填遠照，並清除近照。"""
@@ -277,7 +411,12 @@ class App:
         changes = [(r, self.far, name)]
         if self.model.text(r, self.near):
             changes.append((r, self.near, None))
-        self._write(changes, f"第 {r} 列 良好/無法檢測 → 遠照 {name}", advance_row=True, image_step=1)
+        self._write(
+            changes,
+            f"第 {r} 列 良好/無法檢測 → 遠照 {name}",
+            advance_row=True,
+            image_step=1,
+        )
 
     def act_far(self):
         if self._ready():
@@ -295,24 +434,28 @@ class App:
             return
         r = self.table.current_row
         base = self.model.text(r, self.far) or self.browser.current_name()
-        nxt = shift_number(base, self.toolbar.offset())
+        nxt = shift_number(base, self.offset)
         if nxt is None:
             self.set_status("遠照值沒有數字，無法產生連號", error=True)
             return
         warn = self.browser.find(nxt) < 0
-        self._write([(r, self.near, nxt)],
-                    f"第 {r} 列 近照 ← 連號 {nxt}" + ("  ⚠ 資料夾中找不到此檔案" if warn else ""), warn=warn)
+        self._write(
+            [(r, self.near, nxt)],
+            f"第 {r} 列 近照 ← 連號 {nxt}" + ("  ⚠ 資料夾中找不到此檔案" if warn else ""),
+            warn=warn,
+        )
 
     def act_clear(self):
         if self._ready(need_image=False):
             r = self.table.current_row
-            self._write([(r, self.far, None), (r, self.near, None)], f"第 {r} 列 已清除遠照/近照")
+            self._write([(r, self.far, None), (r, self.near, None)], f"第 {r} 列 已清除遠照與近照")
 
     def undo(self):
         if not self.undo_stack:
             self.set_status("沒有可復原的動作")
             return
         group = self.undo_stack.pop()
+        self.ops.set_undo_enabled(bool(self.undo_stack))
         self.model.apply([(r, c, old) for r, c, old in reversed(group)])
         for r, _, _ in group:
             self.table.refresh_row(r)
@@ -322,18 +465,22 @@ class App:
         self.set_status(f"已復原第 {group[0][0]} 列")
 
     # ================================================================ 儲存 / 關閉
-    def save_excel(self, quiet=False):
+    def save_excel(self, quiet: bool = False) -> bool:
         if not self.model.loaded:
             self.set_status("尚未開啟 Excel", error=True)
             return False
         try:
-            self.model.save(backup=self.opts["backup"].get() and not self.backup_done)
+            self.model.save(backup=self.opts["backup"] and not self.backup_done)
             self.backup_done = True
         except PermissionError:
-            messagebox.showerror(APP_TITLE, "無法寫入檔案！\n檔案可能正在 Excel 中開啟，請先關閉 Excel 後再儲存。")
+            QMessageBox.critical(
+                self,
+                APP_TITLE,
+                "無法寫入檔案！\n檔案可能正在 Excel 中開啟，請先關閉 Excel 後再儲存。",
+            )
             return False
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"儲存失敗：\n{exc}")
+            QMessageBox.critical(self, APP_TITLE, f"儲存失敗：\n{exc}")
             return False
         self._update_dirty()
         if not quiet:
@@ -342,41 +489,77 @@ class App:
 
     def _update_dirty(self):
         dirty = self.model.dirty
-        self.dirty_label.config(text="● 尚未儲存" if dirty else "")
-        name = f" - {self.model.filename}" if self.model.path else ""
-        self.root.title(("* " if dirty else "") + APP_TITLE + name)
+        self.toolbar.set_dirty(dirty)
+        if dirty:
+            self.dirty_label.setText("● 尚未儲存")
+            self.dirty_label.setStyleSheet(f"color: {COLOR_ERROR}; font-size: 12px; font-weight: 700;")
+        else:
+            self.dirty_label.setText("")
+        suffix = f" — {self.model.filename}" if self.model.path else ""
+        self.setWindowTitle(("* " if dirty else "") + APP_TITLE + suffix)
 
-    def _confirm_discard(self):
+    def _confirm_discard(self) -> bool:
         if not self.model.dirty:
             return True
-        ans = messagebox.askyesnocancel(APP_TITLE, "Excel 有尚未儲存的變更，要先儲存嗎？")
-        if ans is None:
+        btn = QMessageBox.question(
+            self,
+            APP_TITLE,
+            "Excel 有尚未儲存的變更，要先儲存嗎？",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        if btn == QMessageBox.Cancel:
             return False
-        return self.save_excel() if ans else True
+        return self.save_excel() if btn == QMessageBox.Yes else True
 
     def _save_config(self):
         c = self.cfg
-        try:
-            w = self.main_pane.winfo_width()
-            c["left_w"] = self.main_pane.sashpos(0)
-            c["right_w"] = w - self.main_pane.sashpos(1)
-            c["view_ratio"] = round(self.center_pane.sashpos(0) / max(self.center_pane.winfo_height(), 1), 3)
-        except tk.TclError:
-            pass
-        c.update(self.toolbar.values())
-        c.update({k: v.get() for k, v in self.opts.items()})
-        c.update(geometry=self.root.geometry(), folder=self.browser.cwd or "", excel=self.model.path or "")
+        c["win_maximized"] = self.isMaximized()
+        if not self.isMaximized():
+            c["win_w"] = self.width()
+            c["win_h"] = self.height()
+
+        top_sizes = self.top_split.sizes()
+        if len(top_sizes) == 3 and sum(top_sizes) > 0:
+            c["left_w"] = top_sizes[0]
+            c["right_w"] = top_sizes[2]
+        v_sizes = self.vert_split.sizes()
+        if len(v_sizes) == 2 and sum(v_sizes) > 0:
+            c["top_ratio"] = round(v_sizes[0] / sum(v_sizes), 3)
+
+        c.update(
+            folder=self.browser.cwd or "",
+            excel=self.model.path or "",
+            sheet=self.toolbar.sheet_combo.currentText(),
+            header_row=self.header_row,
+            far_col=get_column_letter(self.far),
+            near_col=get_column_letter(self.near),
+            offset=self.offset,
+            show_cols=self.show_cols_spec,
+            **self.opts,
+        )
         c.save()
 
-    def on_close(self):
+    def closeEvent(self, event):
         if self._confirm_discard():
             self._save_config()
-            self.root.destroy()
+            event.accept()
+        else:
+            event.ignore()
 
-    # ================================================================ 其他
-    def set_status(self, msg, error=False, warn=False):
-        self.status_var.set(msg)
-        self.status_label.config(foreground=COLOR_ERROR if error else COLOR_WARN if warn else "black")
+    # ================================================================ 狀態列與說明
+    def set_status(self, msg: str, error: bool = False, warn: bool = False):
+        self.status_label.setText(msg)
+        if error:
+            color = COLOR_ERROR
+            weight = "600"
+        elif warn:
+            color = COLOR_WARN
+            weight = "600"
+        else:
+            color = COLOR_TEXT_MUTED
+            weight = "400"
+        self.status_label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: {weight};")
 
     def show_help(self):
-        show_help(self.root)
+        HelpDialog(self).exec()
