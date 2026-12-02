@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """上方精簡工具列：開啟/儲存 Excel、工作表切換、鎖定欄位膠囊、設定與快捷鍵。"""
+from __future__ import annotations
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (

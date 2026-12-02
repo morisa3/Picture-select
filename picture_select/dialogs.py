@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """設定對話框（鎖定欄位與偏好）與快捷鍵說明對話框。"""
+from __future__ import annotations
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,

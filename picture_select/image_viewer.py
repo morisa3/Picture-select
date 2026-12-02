@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """中央看圖元件：QGraphicsView 硬體加速縮放、拖曳平移、符合視窗、100%、預覽旋轉與快取。"""
+from __future__ import annotations
+
 import os
 from collections import OrderedDict
 

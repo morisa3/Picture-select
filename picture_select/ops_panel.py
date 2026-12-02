@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """右側精簡操作區：目前列與鎖定欄、無重複的缺失敘述、動態預覽填入按鈕、流程開關。"""
+from __future__ import annotations
+
 import html
 
 from openpyxl.utils import get_column_letter

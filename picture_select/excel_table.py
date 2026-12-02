@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """下方全寬 Excel 表格元件：自動欄寬防截字、遠近照欄置左標示、篩選與進度條、右鍵鎖定欄位。"""
+from __future__ import annotations
+
 from openpyxl.utils import get_column_letter
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics
