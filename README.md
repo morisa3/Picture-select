@@ -6,14 +6,40 @@
 
 ## 安裝與執行
 
-需要 Python 3.8 以上（Windows 安裝時請勾選 tcl/tk，預設就有）。
+需要 Python 3.8 以上（Windows 安裝時請勾選「Add python.exe to PATH」與 tcl/tk，預設就有）。
+
+**Windows：直接雙擊 `啟動.vbs`**
+- 不會跳出黑色命令列視窗。
+- 第一次執行若缺少 Pillow / openpyxl，會在背景自動安裝（約數十秒，請稍候）。
+- 啟動失敗時會跳出錯誤訊息，詳細內容寫在 `error.log`。
+
+手動執行：
 
 ```bash
 pip install -r requirements.txt
-python picture_select.py
+python main.pyw
 ```
 
-Windows 也可以直接雙擊 `啟動.bat`。
+（也可用 `python -m picture_select`）
+
+## 程式結構（模組化）
+
+```
+啟動.vbs                 Windows 無視窗啟動器 (找 Python、缺套件自動安裝)
+main.pyw                 進入點 (pythonw 執行不出現主控台，錯誤寫入 error.log)
+picture_select/
+  app.py                 主視窗：組合各元件 + 填入/復原/儲存流程
+  config.py              常數、顏色、預設值、快捷鍵說明、設定檔讀寫
+  utils.py               共用工具 (連號計算、欄位解析、自然排序…)
+  excel_model.py         Excel 讀寫 (不含介面，可單獨使用/測試)
+  image_viewer.py        看圖元件 (縮放、平移、快取)
+  file_browser.py        檔案瀏覽元件 (上一層、篩選、已使用標記)
+  excel_table.py         Excel 表格元件 (遠照/近照欄固定在最左)
+  ops_panel.py           右側操作區
+  toolbar.py             上方工具列
+  keybindings.py         快捷鍵對照表 ← 想改按鍵改這裡
+  help_dialog.py         快捷鍵說明視窗
+```
 
 ## 畫面配置
 
