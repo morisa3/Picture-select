@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""左側檔案瀏覽元件：上一層、返回紀錄、路徑列、檔名篩選、日期區分篩選與照片屏蔽。"""
+"""左側檔案瀏覽元件：上一層、返回紀錄、路徑列、檔名篩選、日期區分／多筆日期鎖定與照片屏蔽。"""
 from __future__ import annotations
 
 from collections import Counter
+import datetime
 import os
+import re
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -23,8 +26,26 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .config import COLOR_TEXT, COLOR_TEXT_MUTED, COLOR_USED_FILE, IMAGE_EXTS, IS_WIN
+from .config import COLOR_ACCENT, COLOR_TEXT, COLOR_TEXT_MUTED, COLOR_USED_FILE, IMAGE_EXTS, IS_WIN
 from .utils import list_drives, natural_key, photo_date_str, stem
+
+_DATE_INPUT_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
+
+
+def _parse_manual_dates(text: str) -> list[str]:
+    """解析使用者輸入的一或多筆日期（支援換行、逗號、空白與 YYYY-MM-DD / YYYY/M/D）。"""
+    out = []
+    seen = set()
+    for m in _DATE_INPUT_RE.finditer(text or ""):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            ds = datetime.date(y, mo, d).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+        if ds not in seen:
+            seen.add(ds)
+            out.append(ds)
+    return sorted(out, reverse=True)
 
 
 def _make_photo_icon(state: str) -> QIcon:
@@ -89,6 +110,7 @@ class FileBrowser(QFrame):
         self._image_dates: dict[str, str] = {}   # {path: "YYYY-MM-DD"}
         self._date_counts: list[tuple[str, int]] = []  # [("YYYY-MM-DD", count), ...] 新到舊
         self._selected_dates: set[str] | None = None   # None = 全部日期
+        self._date_locked = False                      # True = 切換資料夾與重啟時保留所選日期（支援多筆）
         self._hide_used = False
         self._show_hidden = False
         self._hidden_by_folder: dict[str, set[str]] = {}  # {norm_folder: {basename, ...}}
@@ -179,17 +201,23 @@ class FileBrowser(QFrame):
 
         self.date_multi_btn = QPushButton("多選")
         self.date_multi_btn.setProperty("variant", "subtle")
-        self.date_multi_btn.setToolTip("勾選多個日期顯示，或屏蔽特定日期的照片")
+        self.date_multi_btn.setToolTip("勾選多個日期、手動加入日期或鎖定跨資料夾篩選")
         self.date_multi_btn.setFocusPolicy(Qt.NoFocus)
         self.date_multi_btn.clicked.connect(self._open_multi_date_menu)
         date_row.addWidget(self.date_multi_btn)
 
         lay.addLayout(date_row)
 
-        # 5. 屏蔽控制列（隱藏已用 + 已屏蔽照片管理）
+        # 5. 鎖定日期與屏蔽控制列
         mask_row = QHBoxLayout()
         mask_row.setContentsMargins(2, 0, 2, 0)
-        mask_row.setSpacing(6)
+        mask_row.setSpacing(8)
+
+        self.chk_lock_date = QCheckBox("鎖定日期")
+        self.chk_lock_date.setToolTip("鎖定目前選擇的一筆或多筆日期，切換資料夾與下次開啟都自動保留")
+        self.chk_lock_date.setFocusPolicy(Qt.NoFocus)
+        self.chk_lock_date.toggled.connect(self._on_lock_date_toggled)
+        mask_row.addWidget(self.chk_lock_date)
 
         self.chk_hide_used = QCheckBox("隱藏已用")
         self.chk_hide_used.setToolTip("屏蔽已填入 Excel 的照片，只看尚未使用的照片")
@@ -227,7 +255,7 @@ class FileBrowser(QFrame):
         self.count_label.setContentsMargins(4, 2, 4, 0)
         lay.addWidget(self.count_label)
 
-    # -- 屏蔽紀錄存取（可跨次開啟記憶） ------------------------------------
+    # -- 屏蔽與鎖定日期存取（可跨次開啟記憶） -----------------------------
     def _folder_key(self) -> str:
         return os.path.normcase(os.path.abspath(self.cwd)) if self.cwd else ""
 
@@ -245,6 +273,41 @@ class FileBrowser(QFrame):
 
     def get_hidden_map(self) -> dict[str, list[str]]:
         return {k: sorted(v) for k, v in self._hidden_by_folder.items() if v}
+
+    def set_locked_dates(self, locked: bool, dates: list[str] | set[str] | None):
+        cleaned = {str(d).strip() for d in (dates or []) if str(d).strip()}
+        if locked and cleaned:
+            self._date_locked = True
+            self._selected_dates = cleaned
+        else:
+            self._date_locked = False
+            self._selected_dates = None
+        self._sync_lock_checkbox()
+        self._sync_date_combo()
+        if self.cwd is not None:
+            self._rebuild_list(keep=True)
+
+    def get_locked_dates(self) -> tuple[bool, list[str]]:
+        if self._date_locked and self._selected_dates:
+            return True, sorted(self._selected_dates, reverse=True)
+        return False, []
+
+    def _sync_lock_checkbox(self):
+        self.chk_lock_date.blockSignals(True)
+        self.chk_lock_date.setChecked(self._date_locked)
+        self.chk_lock_date.blockSignals(False)
+        if self._date_locked and self._selected_dates:
+            self.chk_lock_date.setStyleSheet(f"color: {COLOR_ACCENT}; font-weight: 700; font-size: 12px;")
+            self.date_combo.setStyleSheet(
+                f"QComboBox {{ background-color: #EFF6FF; border: 1px solid #93C5FD; "
+                f"color: {COLOR_ACCENT}; font-weight: 600; }}"
+            )
+            dates_str = "、".join(sorted(self._selected_dates, reverse=True))
+            self.date_combo.setToolTip(f"已鎖定日期（跨資料夾保留）：{dates_str}")
+        else:
+            self.chk_lock_date.setStyleSheet("")
+            self.date_combo.setStyleSheet("")
+            self.date_combo.setToolTip("依照片拍攝日期（無 EXIF 則依檔案修改日期）篩選照片")
 
     # -- 焦點輔助 ---------------------------------------------------------
     def focus_list(self):
@@ -284,7 +347,9 @@ class FileBrowser(QFrame):
                 del self.history[:-30]
                 self.back_btn.setEnabled(bool(self.history))
             self.cwd = new
-            self._selected_dates = None  # 切換資料夾時重設日期篩選
+            # 若未勾選「鎖定日期」，切換資料夾時才重設日期篩選；已鎖定則跨資料夾保留！
+            if not self._date_locked:
+                self._selected_dates = None
             self._show_hidden = False
             self.filter_edit.blockSignals(True)
             self.filter_edit.clear()
@@ -358,39 +423,54 @@ class FileBrowser(QFrame):
 
         counts = Counter(dates.values())
         self._date_counts = sorted(counts.items(), key=lambda kv: kv[0], reverse=True)
-        # 若原本選取的日期已不存在於新掃描結果，清回全部
-        if self._selected_dates is not None:
+        # 未鎖定日期時才依目前資料夾有效日期收斂；已鎖定時完整保留所鎖日期不丟失
+        if self._selected_dates is not None and not self._date_locked:
             valid = {d for d, _ in self._date_counts}
             self._selected_dates = self._selected_dates & valid
             if not self._selected_dates or len(self._selected_dates) == len(valid):
                 self._selected_dates = None
 
+        self._sync_lock_checkbox()
         self._sync_date_combo()
         self._rebuild_list(keep=keep, select=select)
 
-    # -- 日期篩選與多選選單 -----------------------------------------------
+    # -- 日期篩選、鎖定與多選選單 -----------------------------------------
+    def _all_known_date_counts(self) -> list[tuple[str, int]]:
+        """合併本資料夾日期與已鎖定但本資料夾無照片的日期（張數記為 0）。"""
+        count_map = dict(self._date_counts)
+        if self._selected_dates:
+            for d in self._selected_dates:
+                count_map.setdefault(d, 0)
+        return sorted(count_map.items(), key=lambda kv: kv[0], reverse=True)
+
     def _sync_date_combo(self):
         cb = self.date_combo
         cb.blockSignals(True)
         cb.clear()
         total = len(self._all_images)
-        if not self._date_counts:
+        merged_counts = self._all_known_date_counts()
+        count_map = dict(merged_counts)
+
+        if not merged_counts:
             cb.addItem("無日期資料", "all")
             cb.setEnabled(False)
-            self.date_multi_btn.setEnabled(False)
+            self.date_multi_btn.setEnabled(True)  # 仍允許手動輸入要鎖定的日期
             cb.blockSignals(False)
             return
 
         cb.setEnabled(True)
-        self.date_multi_btn.setEnabled(len(self._date_counts) > 1)
+        self.date_multi_btn.setEnabled(True)
+        lock_prefix = "🔒 " if self._date_locked else ""
 
         if self._selected_dates and len(self._selected_dates) > 1:
-            sel_cnt = sum(c for d, c in self._date_counts if d in self._selected_dates)
-            cb.addItem(f"已選 {len(self._selected_dates)} 個日期 ({sel_cnt})", "multi")
+            sel_cnt = sum(count_map.get(d, 0) for d in self._selected_dates)
+            label = f"{lock_prefix}已選 {len(self._selected_dates)} 日 ({sel_cnt})"
+            cb.addItem(label, "multi")
 
         cb.addItem(f"全部日期 ({total})", "all")
-        for d, cnt in self._date_counts:
-            cb.addItem(f"{d} ({cnt})", d)
+        for d, cnt in merged_counts:
+            prefix = lock_prefix if (self._date_locked and self._selected_dates and d in self._selected_dates) else ""
+            cb.addItem(f"{prefix}{d} ({cnt})", d)
 
         if self._selected_dates is None:
             idx = cb.findData("all")
@@ -402,84 +482,187 @@ class FileBrowser(QFrame):
         cb.setCurrentIndex(max(0, idx))
         cb.blockSignals(False)
 
+    def _on_lock_date_toggled(self, checked: bool):
+        if checked:
+            if not self._selected_dates:
+                cur_d = self.current_date()
+                if cur_d:
+                    self._selected_dates = {cur_d}
+                elif self._date_counts:
+                    self._selected_dates = {self._date_counts[0][0]}
+                else:
+                    # 目前資料夾尚無照片，請使用者直接輸入要鎖定的日期
+                    self.chk_lock_date.blockSignals(True)
+                    self.chk_lock_date.setChecked(False)
+                    self.chk_lock_date.blockSignals(False)
+                    self._prompt_manual_lock_dates()
+                    return
+            self._date_locked = True
+            self._sync_lock_checkbox()
+            self._sync_date_combo()
+            self._rebuild_list(keep=True)
+            dates_str = "、".join(sorted(self._selected_dates, reverse=True))
+            self.status_message.emit(f"已鎖定日期：{dates_str}（切換資料夾將自動保留，可點「多選」增減）", False)
+        else:
+            self._date_locked = False
+            self._sync_lock_checkbox()
+            self._sync_date_combo()
+            self.status_message.emit("已解除日期鎖定（切換資料夾時將恢復顯示全部日期）", False)
+
+    def _prompt_manual_lock_dates(self):
+        preset = ", ".join(sorted(self._selected_dates, reverse=True)) if self._selected_dates else ""
+        text, ok = QInputDialog.getText(
+            self,
+            "手動輸入鎖定日期",
+            "請輸入要鎖定的日期（可輸入多筆，以逗號或空白分隔）：\n範例：2026-11-29, 2026-11-30",
+            text=preset,
+        )
+        if not ok:
+            return
+        parsed = _parse_manual_dates(text)
+        if not parsed:
+            self.status_message.emit("日期格式無法辨識，請輸入如 2026-11-30", True)
+            return
+        self._selected_dates = set(parsed)
+        self._date_locked = True
+        self._sync_lock_checkbox()
+        self._sync_date_combo()
+        self._rebuild_list(keep=True)
+        self.status_message.emit(f"已鎖定日期：{'、'.join(parsed)}（跨資料夾保留）", False)
+
     def _on_date_combo_activated(self, idx: int):
         data = self.date_combo.itemData(idx)
         if data == "all":
-            self._selected_dates = None
-            self._sync_date_combo()
-            self._rebuild_list(keep=True)
-            self.status_message.emit("已顯示全部日期的照片", False)
+            self.show_all_dates()
         elif data == "multi":
             self._open_multi_date_menu()
         elif isinstance(data, str):
             self._selected_dates = {data}
+            self._sync_lock_checkbox()
             self._sync_date_combo()
             self._rebuild_list(keep=True)
-            self.status_message.emit(f"已篩選日期：{data}（共 {len(self.images)} 張）", False)
+            lock_txt = "（已鎖定）" if self._date_locked else ""
+            self.status_message.emit(f"已篩選日期：{data}{lock_txt}（本資料夾 {len(self.images)} 張）", False)
 
     def _open_multi_date_menu(self):
-        if not self._date_counts:
-            return
         menu = _StayOpenMenu(self)
-        all_dates = {d for d, _ in self._date_counts}
+        merged_counts = self._all_known_date_counts()
+        all_dates = {d for d, _ in merged_counts}
         active = set(all_dates) if self._selected_dates is None else set(self._selected_dates)
 
-        act_all = menu.addAction(f"顯示全部日期 ({len(self._all_images)} 張)")
+        act_lock = menu.addAction("鎖定勾選日期（切換資料夾保留）")
+        act_lock.setCheckable(True)
+        act_lock.setChecked(self._date_locked)
+
+        act_all = menu.addAction(f"顯示全部日期並解除鎖定 ({len(self._all_images)} 張)")
         act_all.triggered.connect(self.show_all_dates)
+
+        act_manual = menu.addAction("手動輸入／編輯鎖定日期…")
+        act_manual.triggered.connect(self._prompt_manual_lock_dates)
+
         cur_d = self.current_date()
         if cur_d:
-            act_cur = menu.addAction(f"只顯示目前照片日期 ({cur_d})")
+            act_cur = menu.addAction(f"只選目前照片日期 ({cur_d})")
             act_cur.triggered.connect(lambda: self.only_date(cur_d))
-        menu.addSeparator()
+
+        if merged_counts:
+            menu.addSeparator()
 
         date_actions = {}
-        for d, cnt in self._date_counts:
+        for d, cnt in merged_counts:
             act = menu.addAction(f"{d}   ({cnt} 張)")
             act.setCheckable(True)
             act.setChecked(d in active)
             date_actions[d] = act
 
-        def on_toggle(date_key: str):
+        def on_toggle():
             chosen = {d for d, a in date_actions.items() if a.isChecked()}
-            if not chosen or chosen == all_dates:
+            if not chosen:
+                self._selected_dates = None
+                self._date_locked = False
+                act_lock.setChecked(False)
+            elif not act_lock.isChecked() and chosen == all_dates and len(self._date_counts) == len(all_dates):
                 self._selected_dates = None
             else:
                 self._selected_dates = chosen
+                self._date_locked = act_lock.isChecked()
+            self._sync_lock_checkbox()
             self._sync_date_combo()
             self._rebuild_list(keep=True)
 
-        for d, act in date_actions.items():
-            act.triggered.connect(lambda _=False, dk=d: on_toggle(dk))
+        def on_lock_action():
+            want_lock = act_lock.isChecked()
+            if want_lock:
+                chosen = {d for d, a in date_actions.items() if a.isChecked()}
+                if not chosen:
+                    act_lock.setChecked(False)
+                    return
+                self._selected_dates = chosen
+                self._date_locked = True
+            else:
+                self._date_locked = False
+                chosen = {d for d, a in date_actions.items() if a.isChecked()}
+                if chosen == all_dates:
+                    self._selected_dates = None
+            self._sync_lock_checkbox()
+            self._sync_date_combo()
+            self._rebuild_list(keep=True)
+
+        act_lock.triggered.connect(lambda _=False: on_lock_action())
+        for act in date_actions.values():
+            act.triggered.connect(lambda _=False: on_toggle())
 
         menu.exec(self.date_multi_btn.mapToGlobal(self.date_multi_btn.rect().bottomLeft()))
 
     def show_all_dates(self):
         self._selected_dates = None
+        self._date_locked = False
+        self._sync_lock_checkbox()
         self._sync_date_combo()
         self._rebuild_list(keep=True)
-        self.status_message.emit("已顯示全部日期的照片", False)
+        self.status_message.emit("已顯示全部日期並解除日期鎖定", False)
 
-    def only_date(self, date_str: str):
+    def only_date(self, date_str: str, lock: bool | None = None):
         if not date_str:
             return
         self._selected_dates = {date_str}
+        if lock is not None:
+            self._date_locked = bool(lock)
+        self._sync_lock_checkbox()
         self._sync_date_combo()
         self._rebuild_list(keep=True)
-        self.status_message.emit(f"只顯示 {date_str} 的照片（共 {len(self.images)} 張）", False)
+        lock_txt = "（已跨資料夾鎖定）" if self._date_locked else ""
+        self.status_message.emit(f"只顯示 {date_str} 的照片{lock_txt}（本資料夾 {len(self.images)} 張）", False)
+
+    def add_locked_date(self, date_str: str):
+        """將指定日期加入鎖定清單（支援累加多筆日期）。"""
+        if not date_str:
+            return
+        if self._selected_dates is None:
+            self._selected_dates = {date_str}
+        else:
+            self._selected_dates.add(date_str)
+        self._date_locked = True
+        self._sync_lock_checkbox()
+        self._sync_date_combo()
+        self._rebuild_list(keep=True)
+        dates_str = "、".join(sorted(self._selected_dates, reverse=True))
+        self.status_message.emit(f"已加入鎖定日期：{dates_str}（切換資料夾保留）", False)
 
     def exclude_date(self, date_str: str):
-        if not date_str or not self._date_counts:
+        if not date_str:
             return
-        all_dates = {d for d, _ in self._date_counts}
-        active = set(all_dates) if self._selected_dates is None else set(self._selected_dates)
+        merged_dates = {d for d, _ in self._all_known_date_counts()}
+        active = set(merged_dates) if self._selected_dates is None else set(self._selected_dates)
         active.discard(date_str)
         if not active:
             self.status_message.emit("無法屏蔽所有日期（至少保留一個日期）", True)
             return
-        self._selected_dates = active if active != all_dates else None
+        self._selected_dates = active if (not self._date_locked and active == merged_dates) else active
+        self._sync_lock_checkbox()
         self._sync_date_combo()
         self._rebuild_list(keep=True)
-        self.status_message.emit(f"已屏蔽 {date_str} 的照片（剩餘 {len(self.images)} 張）", False)
+        self.status_message.emit(f"已屏蔽 {date_str} 的照片（本資料夾剩餘 {len(self.images)} 張）", False)
 
     # -- 手動照片屏蔽與隱藏已用 -------------------------------------------
     def _on_hide_used_toggled(self, checked: bool):
@@ -623,6 +806,13 @@ class FileBrowser(QFrame):
     def _emit_empty_reason(self):
         if not self._all_images:
             self.image_changed.emit(None, "此資料夾沒有照片\n雙擊或按 Enter 進入資料夾，按 Backspace 返回上一層")
+        elif self._date_locked and self._selected_dates:
+            dates_str = "、".join(sorted(self._selected_dates, reverse=True))
+            self.image_changed.emit(
+                None,
+                f"目前鎖定的日期（{dates_str}）在此資料夾沒有照片\n"
+                "切換至其他資料夾會自動套用鎖定，或取消左側「鎖定日期」",
+            )
         else:
             self.image_changed.emit(None, "目前日期或屏蔽條件下沒有可顯示的照片\n請切換上方日期篩選或取消屏蔽")
 
@@ -662,15 +852,20 @@ class FileBrowser(QFrame):
 
         if d_str:
             menu.addSeparator()
-            act_only = menu.addAction(f"只顯示 {d_str} 的照片")
-            act_only.triggered.connect(lambda: self.only_date(d_str))
+            act_only_lock = menu.addAction(f"鎖定此日期 ({d_str})（跨資料夾保留）")
+            act_only_lock.triggered.connect(lambda: self.only_date(d_str, lock=True))
+            if self._date_locked and self._selected_dates and d_str not in self._selected_dates:
+                act_add_lock = menu.addAction(f"將 {d_str} 加入鎖定日期")
+                act_add_lock.triggered.connect(lambda: self.add_locked_date(d_str))
+            act_only = menu.addAction(f"僅本資料夾顯示 {d_str}")
+            act_only.triggered.connect(lambda: self.only_date(d_str, lock=False))
             act_excl = menu.addAction(f"屏蔽 {d_str} 的所有照片")
             act_excl.triggered.connect(lambda: self.exclude_date(d_str))
 
-        if self._selected_dates is not None or self._current_hidden_set():
+        if self._selected_dates is not None or self._date_locked or self._current_hidden_set():
             menu.addSeparator()
-            if self._selected_dates is not None:
-                act_all = menu.addAction("顯示全部日期")
+            if self._selected_dates is not None or self._date_locked:
+                act_all = menu.addAction("顯示全部日期並解除鎖定")
                 act_all.triggered.connect(self.show_all_dates)
             if self._current_hidden_set():
                 act_unhide = menu.addAction("取消本資料夾全部屏蔽")

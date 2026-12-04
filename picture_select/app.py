@@ -149,6 +149,7 @@ class MainWindow(QMainWindow):
         self.browser.image_changed.connect(self._on_image_change)
         self.browser.status_message.connect(lambda m, err: self.set_status(m, error=err))
         self.browser.set_hidden_map(self.cfg.get("hidden_photos", {}))
+        self.browser.set_locked_dates(self.cfg.get("date_locked", False), self.cfg.get("locked_dates", []))
 
         self.viewer.prev_requested.connect(self.browser.prev_image)
         self.viewer.next_requested.connect(self.browser.next_image)
@@ -747,6 +748,7 @@ class MainWindow(QMainWindow):
         if len(v_sizes) == 2 and sum(v_sizes) > 0:
             c["top_ratio"] = round(v_sizes[0] / sum(v_sizes), 3)
 
+        date_locked, locked_dates = self.browser.get_locked_dates()
         c.update(
             folder=self.browser.cwd or "",
             excel=self.model.path or "",
@@ -757,6 +759,8 @@ class MainWindow(QMainWindow):
             offset=self.offset,
             show_cols=self.show_cols_spec,
             hidden_photos=self.browser.get_hidden_map(),
+            date_locked=date_locked,
+            locked_dates=locked_dates,
             **self.opts,
         )
         c.save()

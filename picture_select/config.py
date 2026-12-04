@@ -64,6 +64,8 @@ DEFAULTS = {
     "right_w": 295,
     "top_ratio": 0.62,
     "hidden_photos": {},
+    "date_locked": False,
+    "locked_dates": [],
 }
 
 SHORTCUTS = [
