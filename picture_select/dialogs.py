@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""設定對話框（鎖定欄位與偏好）與快捷鍵說明對話框。"""
+"""設定對話框（鎖定欄位與偏好）、整列編輯/新增對話框、快捷鍵說明對話框。"""
 from __future__ import annotations
 
+from openpyxl.utils import get_column_letter
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -15,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -22,8 +25,123 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .config import APP_TITLE, COLOR_ACCENT, COLOR_TEXT_MUTED, SHORTCUTS
+from .config import APP_TITLE, COLOR_ACCENT, COLOR_SUCCESS, COLOR_TEXT_MUTED, SHORTCUTS
 from .utils import col_index, parse_columns
+
+_MULTILINE_KEYWORDS = ("缺失", "敘述", "說明", "備註", "劣化", "異常", "建議", "原因", "維修")
+
+
+class RowEditDialog(QDialog):
+    """編輯既有列或新增/複製列的所有欄位（支援多行缺失敘述與 Ctrl+Enter 快速套用）。"""
+
+    def __init__(
+        self,
+        columns: list[tuple[int, str, str]],  # [(col_idx, header_title, initial_text), ...]
+        far: int,
+        near: int,
+        title: str = "編輯列內容",
+        ok_text: str = "套用變更",
+        subtitle: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumSize(520, 440)
+        self.resize(560, min(640, 170 + len(columns) * 44))
+        self._far = far
+        self._near = near
+        self._widgets: dict[int, QLineEdit | QPlainTextEdit] = {}
+        self._result: dict[int, str] | None = None
+        self._build(columns, ok_text, subtitle)
+
+    def _build(self, columns: list[tuple[int, str, str]], ok_text: str, subtitle: str):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        if subtitle:
+            sub = QLabel(subtitle)
+            sub.setWordWrap(True)
+            sub.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
+            lay.addWidget(sub)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        body = QWidget()
+        form = QFormLayout(body)
+        form.setContentsMargins(2, 4, 10, 4)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignTop)
+        form.setSpacing(8)
+
+        first_focus = None
+        for c, head, val in columns:
+            letter = get_column_letter(c)
+            if c == self._far:
+                lbl = QLabel(f"★{letter} 遠照" + (f" ({head})" if head and head != "遠照" else ""))
+                lbl.setStyleSheet(f"color: {COLOR_ACCENT}; font-weight: 700; padding-top: 4px;")
+            elif c == self._near:
+                lbl = QLabel(f"★{letter} 近照" + (f" ({head})" if head and head != "近照" else ""))
+                lbl.setStyleSheet(f"color: {COLOR_SUCCESS}; font-weight: 700; padding-top: 4px;")
+            else:
+                lbl = QLabel(f"{letter} {head}" if head else f"欄位 {letter}")
+                lbl.setStyleSheet("font-weight: 600; color: #334155; padding-top: 4px;")
+
+            is_multiline = (
+                c not in (self._far, self._near)
+                and (any(k in head for k in _MULTILINE_KEYWORDS) or "\n" in val or len(val) >= 28)
+            )
+            if is_multiline:
+                w = QPlainTextEdit(val)
+                w.setTabChangesFocus(True)
+                w.setFixedHeight(68)
+                w.setStyleSheet(
+                    "QPlainTextEdit { background: #FFFFFF; border: 1px solid #DCE2EA; "
+                    "border-radius: 6px; padding: 5px 8px; }"
+                    "QPlainTextEdit:focus { border-color: #2563EB; }"
+                )
+            else:
+                w = QLineEdit(val)
+
+            self._widgets[c] = w
+            form.addRow(lbl, w)
+
+            # 預設聚焦在「缺失敘述」等核心欄位，方便直接開打
+            if first_focus is None and any(k in head for k in ("缺失", "敘述", "說明")):
+                first_focus = w
+
+        scroll.setWidget(body)
+        lay.addWidget(scroll, 1)
+
+        tip = QLabel("提示：按 Tab 切換欄位，Ctrl+Enter 快速確認；留空會清除該儲存格內容。")
+        tip.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
+        lay.addWidget(tip)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.Ok)
+        ok_btn.setText(ok_text)
+        ok_btn.setProperty("variant", "primary")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._on_accept)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self._on_accept)
+
+        if first_focus is not None:
+            first_focus.setFocus()
+
+    def _on_accept(self):
+        out: dict[int, str] = {}
+        for c, w in self._widgets.items():
+            out[c] = w.toPlainText() if isinstance(w, QPlainTextEdit) else w.text()
+        self._result = out
+        self.accept()
+
+    def values(self) -> dict[int, str] | None:
+        return self._result
 
 
 class SettingsDialog(QDialog):
@@ -73,7 +191,8 @@ class SettingsDialog(QDialog):
         self.offset_spin.setRange(-20, 20)
         self.offset_spin.setMaximumWidth(110)
         self.offset_spin.setValue(int(v.get("offset", 1)))
-        self.offset_spin.setPrefix("+") if self.offset_spin.value() > 0 else None
+        if self.offset_spin.value() > 0:
+            self.offset_spin.setPrefix("+")
         self.offset_spin.valueChanged.connect(
             lambda val: self.offset_spin.setPrefix("+" if val > 0 else "")
         )
@@ -106,7 +225,7 @@ class SettingsDialog(QDialog):
         self.chk_backup.setChecked(bool(v.get("backup", True)))
         opt_lay.addWidget(self.chk_backup)
 
-        self.chk_autosave = QCheckBox("每次填入後自動存檔（不需手動按 Ctrl+S）")
+        self.chk_autosave = QCheckBox("每次填入或編輯後自動存檔（不需手動按 Ctrl+S）")
         self.chk_autosave.setChecked(bool(v.get("autosave", False)))
         opt_lay.addWidget(self.chk_autosave)
 
@@ -158,7 +277,7 @@ class HelpDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("快捷鍵說明")
-        self.setMinimumSize(480, 560)
+        self.setMinimumSize(490, 580)
         self._build()
 
     def _build(self):
@@ -202,7 +321,7 @@ class HelpDialog(QDialog):
         scroll.setWidget(body)
         lay.addWidget(scroll, 1)
 
-        note = QLabel("※ 游標位於輸入框時單鍵快捷鍵會自動暫停，避免打字誤觸；按 Esc 即可回到檔案清單。")
+        note = QLabel("※ 游標位於輸入框或表格編輯中時，單鍵快捷鍵會自動暫停；按 Esc 取消編輯或回到檔案清單。")
         note.setWordWrap(True)
         note.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 12px;")
         lay.addWidget(note)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""下方全寬 Excel 表格元件：自動欄寬防截字、遠近照欄置左標示、篩選與進度條、右鍵鎖定欄位。"""
+"""下方全寬 Excel 表格元件：雙擊/F2 原地編輯、插入/複製/刪除列、自動欄寬、篩選與右鍵鎖定欄位。"""
 from __future__ import annotations
 
 from openpyxl.utils import get_column_letter
@@ -25,6 +25,8 @@ from .utils import cell_text
 
 
 class _ExcelTableModel(QAbstractTableModel):
+    cell_edited = Signal(int, int, str)  # (excel_row, excel_col, new_text)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.excel = None
@@ -61,6 +63,12 @@ class _ExcelTableModel(QAbstractTableModel):
         if section <= 0 or section > len(self.cols):
             return None
         return self.cols[section - 1]
+
+    def flags(self, index: QModelIndex):
+        base = super().flags(index)
+        if index.isValid() and index.column() > 0:
+            return base | Qt.ItemIsEditable
+        return base
 
     def headerData(self, section: int, orientation: Qt.Orientation, role=Qt.DisplayRole):
         if orientation != Qt.Horizontal or self.excel is None:
@@ -103,12 +111,18 @@ class _ExcelTableModel(QAbstractTableModel):
             c = self.cols[col_idx - 1]
             return cell_text(self.excel.get(r, c)).replace("\n", " ")
 
+        if role == Qt.EditRole:
+            if col_idx == 0:
+                return str(r)
+            c = self.cols[col_idx - 1]
+            return cell_text(self.excel.get(r, c))
+
         if role == Qt.ToolTipRole:
             if col_idx == 0:
                 return f"Excel 第 {r} 列"
             c = self.cols[col_idx - 1]
             txt = cell_text(self.excel.get(r, c))
-            return txt if txt else None
+            return (txt + "\n（雙擊或按 F2 可直接編輯）") if txt else "雙擊或按 F2 可直接編輯"
 
         if role == Qt.TextAlignmentRole:
             if col_idx == 0:
@@ -138,6 +152,18 @@ class _ExcelTableModel(QAbstractTableModel):
                 return QBrush(QColor(COLOR_DONE_FAR))
         return None
 
+    def setData(self, index: QModelIndex, value, role=Qt.EditRole) -> bool:
+        if role != Qt.EditRole or not index.isValid() or index.column() <= 0 or self.excel is None:
+            return False
+        r = self.rows[index.row()]
+        c = self.cols[index.column() - 1]
+        new_text = "" if value is None else str(value)
+        old_text = cell_text(self.excel.get(r, c))
+        if new_text == old_text:
+            return False
+        self.cell_edited.emit(r, c, new_text)
+        return True
+
     def refresh_excel_row(self, excel_row: int):
         vr = self.view_row(excel_row)
         if vr is not None:
@@ -147,8 +173,13 @@ class _ExcelTableModel(QAbstractTableModel):
 
 
 class ExcelTable(QFrame):
-    row_changed = Signal(object)       # int (Excel row) or None
+    row_changed = Signal(object)              # int (Excel row) or None
     lock_column_requested = Signal(str, int)  # ("far"|"near", col_index)
+    cell_edited = Signal(int, int, str)       # (excel_row, excel_col, new_text)
+    edit_row_requested = Signal()
+    insert_row_requested = Signal(str, bool)  # ("below"|"above", open_dialog)
+    duplicate_row_requested = Signal()
+    delete_row_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -161,6 +192,7 @@ class ExcelTable(QFrame):
         self._filter_mode = "all"  # "all" | "empty" | "filled"
 
         self.table_model = _ExcelTableModel(self)
+        self.table_model.cell_edited.connect(self.cell_edited)
         self._build()
 
     def _build(self):
@@ -168,13 +200,13 @@ class ExcelTable(QFrame):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        # 上方精簡標頭列：篩選切換 + 進度條 + 簡潔色標提示
+        # 上方標頭列：篩選切換 + 列操作（插入/複製/編輯/刪除）+ 進度條
         header = QWidget()
         header.setObjectName("TableHeader")
-        header.setFixedHeight(38)
+        header.setFixedHeight(40)
         hlay = QHBoxLayout(header)
         hlay.setContentsMargins(12, 4, 12, 4)
-        hlay.setSpacing(8)
+        hlay.setSpacing(6)
 
         title = QLabel("Excel 表單")
         title.setStyleSheet("font-weight: 700; color: #0F172A;")
@@ -188,18 +220,50 @@ class ExcelTable(QFrame):
         for b in (self.btn_all, self.btn_empty, self.btn_filled):
             hlay.addWidget(b)
 
+        sep = QFrame()
+        sep.setFrameShape(QFrame.VLine)
+        sep.setStyleSheet("color: #DCE2EA;")
+        sep.setFixedHeight(18)
+        hlay.addWidget(sep)
+
+        def row_btn(text, tip, slot, variant="subtle"):
+            b = QPushButton(text)
+            b.setProperty("variant", variant)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(slot)
+            hlay.addWidget(b)
+            return b
+
+        self.btn_insert = row_btn(
+            "＋ 插入列", "在目前列下方插入新缺失列 (Insert)",
+            lambda: self.insert_row_requested.emit("below", True),
+        )
+        self.btn_dup = row_btn(
+            "複製列", "複製目前列欄位到下方新列（不含遠/近照）(Ctrl+D)",
+            self.duplicate_row_requested.emit,
+        )
+        self.btn_edit = row_btn(
+            "編輯列", "開啟表單編輯目前列所有欄位 (E)；亦可雙擊表格儲存格直接改",
+            self.edit_row_requested.emit,
+        )
+        self.btn_delete = row_btn(
+            "刪除列", "刪除目前選取的資料列（可 Ctrl+Z 復原）",
+            self.delete_row_requested.emit, variant="danger",
+        )
+
         hlay.addStretch(1)
 
         legend = QLabel(
-            f'<span style="color:#059669;">■</span> 缺失（遠+近）&nbsp;&nbsp;'
-            f'<span style="color:#2563EB;">■</span> 良好/無法檢測（遠）&nbsp;&nbsp;'
-            f'<span style="color:#94A3B8;">｜右鍵欄名可鎖定欄位</span>'
+            '<span style="color:#059669;">■</span> 缺失&nbsp;&nbsp;'
+            '<span style="color:#2563EB;">■</span> 良好/無法檢測&nbsp;&nbsp;'
+            '<span style="color:#94A3B8;">｜雙擊改字・右鍵更多操作</span>'
         )
         legend.setStyleSheet("font-size: 12px; color: #64748B;")
         hlay.addWidget(legend)
 
         self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedWidth(100)
+        self.progress_bar.setFixedWidth(92)
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
@@ -211,19 +275,21 @@ class ExcelTable(QFrame):
 
         lay.addWidget(header)
 
-        # 表格主體
+        # 表格主體（支援雙擊 / F2 原地編輯）
         self.view = QTableView()
         self.view.setObjectName("ExcelView")
         self.view.setModel(self.table_model)
         self.view.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.view.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.view.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.view.setWordWrap(False)
         self.view.setAlternatingRowColors(False)
         self.view.verticalHeader().setVisible(False)
         self.view.verticalHeader().setDefaultSectionSize(30)
         self.view.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._on_row_context_menu)
 
         hh = self.view.horizontalHeader()
         hh.setHighlightSections(False)
@@ -234,6 +300,8 @@ class ExcelTable(QFrame):
 
         self.view.selectionModel().currentRowChanged.connect(self._on_selection_changed)
         lay.addWidget(self.view, 1)
+
+        self._update_row_buttons()
 
     def _make_filter_btn(self, text: str, mode: str, checked: bool = False) -> QPushButton:
         b = QPushButton(text)
@@ -252,13 +320,37 @@ class ExcelTable(QFrame):
         if self.excel and self.excel.loaded:
             self._rebuild_rows(keep_row=self.current_row)
 
+    def set_filter_all(self):
+        if self._filter_mode != "all":
+            self.btn_all.setChecked(True)
+            self._filter_mode = "all"
+
+    def is_editing(self) -> bool:
+        return self.view.state() == QAbstractItemView.EditingState
+
+    def edit_current_cell(self):
+        """以 F2 開始編輯目前選取儲存格（若落在列號欄則改選第一資料欄）。"""
+        if not self.excel or not self.excel.loaded or self.current_row is None:
+            return
+        idx = self.view.currentIndex()
+        if not idx.isValid():
+            vr = self.table_model.view_row(self.current_row)
+            if vr is None:
+                return
+            idx = self.table_model.index(vr, 1 if self.table_model.columnCount() > 1 else 0)
+        if idx.column() == 0 and self.table_model.columnCount() > 1:
+            idx = self.table_model.index(idx.row(), 1)
+        if idx.column() > 0:
+            self.view.setCurrentIndex(idx)
+            self.view.edit(idx)
+
     # -- 建立與更新 -------------------------------------------------------
-    def build(self, excel, show_cols, far: int, near: int):
+    def build(self, excel, show_cols, far: int, near: int, keep_row=None, resize_cols: bool = True):
         self.excel = excel
         self.show_cols = show_cols
         self.far = far
         self.near = near
-        self._rebuild_rows(keep_row=self.current_row, resize_cols=True)
+        self._rebuild_rows(keep_row=keep_row if keep_row is not None else self.current_row, resize_cols=resize_cols)
 
     def _visible_cols(self) -> list[int]:
         if not self.excel:
@@ -284,6 +376,7 @@ class ExcelTable(QFrame):
             self.table_model.configure(None, [], [], self.far, self.near)
             self.current_row = None
             self.update_progress()
+            self._update_row_buttons()
             self.row_changed.emit(None)
             return
 
@@ -300,7 +393,16 @@ class ExcelTable(QFrame):
             self.select(target)
         else:
             self.current_row = None
+            self._update_row_buttons()
             self.row_changed.emit(None)
+
+    def _update_row_buttons(self):
+        loaded = bool(self.excel and self.excel.loaded)
+        has_row = loaded and self.current_row is not None
+        self.btn_insert.setEnabled(loaded)
+        self.btn_dup.setEnabled(has_row)
+        self.btn_edit.setEnabled(has_row)
+        self.btn_delete.setEnabled(has_row)
 
     def auto_fit_columns(self):
         """依標頭與資料內容智慧計算欄寬，避免日期、人名與缺失敘述被切字。"""
@@ -348,7 +450,7 @@ class ExcelTable(QFrame):
         self.table_model.refresh_excel_row(excel_row)
         self.update_progress()
 
-    # -- 右鍵標頭選單（鎖定指定欄位）--------------------------------------
+    # -- 右鍵選單（欄名鎖定 & 資料列操作） --------------------------------
     def _on_header_context_menu(self, pos):
         hh = self.view.horizontalHeader()
         section = hh.logicalIndexAt(pos)
@@ -367,6 +469,40 @@ class ExcelTable(QFrame):
         act_fit.triggered.connect(self.auto_fit_columns)
         menu.exec(hh.mapToGlobal(pos))
 
+    def _on_row_context_menu(self, pos):
+        if not self.excel or not self.excel.loaded:
+            return
+        idx = self.view.indexAt(pos)
+        if idx.isValid():
+            r = self.table_model.excel_row(idx.row())
+            if r is not None:
+                self.select(r)
+                self.view.setCurrentIndex(idx)
+
+        menu = QMenu(self)
+        if idx.isValid() and idx.column() > 0:
+            act_cell = menu.addAction("編輯此儲存格 (F2)")
+            act_cell.triggered.connect(lambda: self.view.edit(idx))
+        if self.current_row is not None:
+            act_row = menu.addAction(f"編輯第 {self.current_row} 列所有欄位… (E)")
+            act_row.triggered.connect(self.edit_row_requested.emit)
+            menu.addSeparator()
+
+        act_below = menu.addAction("在下方插入新列… (Insert)")
+        act_below.triggered.connect(lambda: self.insert_row_requested.emit("below", True))
+        act_blank = menu.addAction("在下方直接插入空白列")
+        act_blank.triggered.connect(lambda: self.insert_row_requested.emit("below", False))
+        if self.current_row is not None:
+            act_above = menu.addAction("在上方插入新列…")
+            act_above.triggered.connect(lambda: self.insert_row_requested.emit("above", True))
+            act_dup = menu.addAction("複製此列到下方（清空遠/近照）… (Ctrl+D)")
+            act_dup.triggered.connect(self.duplicate_row_requested.emit)
+            menu.addSeparator()
+            act_del = menu.addAction(f"刪除第 {self.current_row} 列")
+            act_del.triggered.connect(self.delete_row_requested.emit)
+
+        menu.exec(self.view.viewport().mapToGlobal(pos))
+
     # -- 選取與導覽 -------------------------------------------------------
     def _on_selection_changed(self, current: QModelIndex, _previous: QModelIndex):
         if not current.isValid():
@@ -374,19 +510,23 @@ class ExcelTable(QFrame):
         r = self.table_model.excel_row(current.row())
         if r != self.current_row:
             self.current_row = r
+            self._update_row_buttons()
             self.row_changed.emit(r)
 
     def select(self, excel_row: int):
         vr = self.table_model.view_row(excel_row)
         if vr is None:
             return
-        idx = self.table_model.index(vr, 0)
+        cur_col = self.view.currentIndex().column()
+        col = cur_col if 0 <= cur_col < self.table_model.columnCount() else 0
+        idx = self.table_model.index(vr, col)
         self.view.selectionModel().blockSignals(True)
         self.view.selectRow(vr)
         self.view.setCurrentIndex(idx)
         self.view.selectionModel().blockSignals(False)
         self.view.scrollTo(idx, QAbstractItemView.PositionAtCenter)
         self.current_row = excel_row
+        self._update_row_buttons()
         self.row_changed.emit(excel_row)
 
     def next_row(self):

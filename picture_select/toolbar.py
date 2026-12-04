@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QStyle,
     QWidget,
 )
 
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 class Toolbar(QWidget):
     open_clicked = Signal()
     save_clicked = Signal()
+    reload_clicked = Signal()
     sheet_changed = Signal(str)
     settings_clicked = Signal()
     help_clicked = Signal()
@@ -46,6 +48,16 @@ class Toolbar(QWidget):
         self.save_btn.setFocusPolicy(Qt.NoFocus)
         self.save_btn.clicked.connect(self.save_clicked)
         lay.addWidget(self.save_btn)
+
+        self.reload_btn = QPushButton()
+        self.reload_btn.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
+        self.reload_btn.setProperty("variant", "icon")
+        self.reload_btn.setToolTip("從硬碟重新載入目前 Excel 檔案 (Ctrl+R)")
+        self.reload_btn.setFixedWidth(30)
+        self.reload_btn.setEnabled(False)
+        self.reload_btn.setFocusPolicy(Qt.NoFocus)
+        self.reload_btn.clicked.connect(self.reload_clicked)
+        lay.addWidget(self.reload_btn)
 
         self.file_label = QLabel("尚未開啟 Excel")
         self.file_label.setStyleSheet("font-weight: 600; color: #475569; padding: 0 4px;")
@@ -108,6 +120,7 @@ class Toolbar(QWidget):
         self.file_label.setStyleSheet("font-weight: 600; color: #0F172A; padding: 0 4px;")
         self.file_label.setToolTip(full_path)
 
+        self.reload_btn.setEnabled(bool(full_path))
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         self.sheet_combo.addItems(sheets)

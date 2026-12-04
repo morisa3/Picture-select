@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""PySide6 全域與單鍵快捷鍵過濾器（輸入框自動讓位、不與清單/表格預設鍵衝突）。"""
+"""PySide6 全域與單鍵快捷鍵過濾器（輸入框與表格編輯時自動讓位，不與原生按鍵衝突）。"""
+from __future__ import annotations
+
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -12,7 +14,7 @@ from PySide6.QtWidgets import (
 
 
 def is_text_input(widget) -> bool:
-    """焦點位於文字輸入元件時，單鍵快捷鍵不攔截。"""
+    """焦點位於文字輸入元件（包含表格原地編輯器）時，單鍵快捷鍵不攔截。"""
     if widget is None:
         return False
     if isinstance(widget, (QLineEdit, QAbstractSpinBox, QPlainTextEdit)):
@@ -42,23 +44,37 @@ class ShortcutFilter(QObject):
         ctrl = bool(mods & Qt.ControlModifier)
         alt = bool(mods & Qt.AltModifier)
         shift = bool(mods & Qt.ShiftModifier)
+        focus_w = QApplication.focusWidget()
+        in_text = is_text_input(focus_w)
 
-        # -- 1. 全域組合鍵（任何焦點皆有效） -------------------------------
+        # -- 1. Esc：若正在原地編輯儲存格，讓表格先取消編輯；否則回檔案清單 --
         if key == Qt.Key_Escape:
+            if self.win.table.is_editing():
+                return False
             self.win.browser.focus_list()
             return True
+
         if key == Qt.Key_F1:
             self.win.show_help()
+            return True
+        if key == Qt.Key_F2 and not in_text:
+            self.win.table.edit_current_cell()
             return True
         if key == Qt.Key_F5:
             self.win.browser.refresh(keep=True)
             return True
 
+        # -- 2. 全域組合鍵 -------------------------------------------------
         if ctrl and not alt:
+            # 輸入框內按 Ctrl+Z 保留給文字框本身的復原
+            if key == Qt.Key_Z and in_text:
+                return False
             ctrl_map = {
                 Qt.Key_O: self.win.open_excel,
                 Qt.Key_S: self.win.save_excel,
+                Qt.Key_R: self.win.reload_excel,
                 Qt.Key_Z: self.win.undo,
+                Qt.Key_D: self.win.act_duplicate_row,
                 Qt.Key_F: self.win.browser.focus_filter,
                 Qt.Key_L: self.win.browser.focus_path,
                 Qt.Key_Comma: self.win.open_settings,
@@ -76,15 +92,11 @@ class ShortcutFilter(QObject):
                 self.win.browser.go_back()
                 return True
 
-        # -- 2. 輸入框中不觸發單鍵快捷鍵 -----------------------------------
-        focus_w = QApplication.focusWidget()
-        if is_text_input(focus_w):
+        # -- 3. 輸入框或表格編輯中不觸發單鍵快捷鍵 ---------------------------
+        if in_text or ctrl or alt:
             return False
 
-        if ctrl or alt:
-            return False
-
-        # -- 3. 單鍵快捷鍵 -------------------------------------------------
+        # -- 4. 單鍵快捷鍵 -------------------------------------------------
         b = self.win.browser
         v = self.win.viewer
         t = self.win.table
@@ -102,6 +114,8 @@ class ShortcutFilter(QObject):
             Qt.Key_F: self.win.act_far,
             Qt.Key_N: self.win.act_near,
             Qt.Key_L: self.win.act_seq,
+            Qt.Key_E: self.win.act_edit_row,
+            Qt.Key_Insert: lambda: self.win.act_insert_row("below", True),
             Qt.Key_Delete: self.win.act_clear,
             Qt.Key_W: t.prev_row,
             Qt.Key_S: t.next_row,
