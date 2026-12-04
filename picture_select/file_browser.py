@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
-"""左側檔案瀏覽元件：上一層、返回紀錄、路徑列、篩選、已使用標記。"""
+"""左側檔案瀏覽元件：上一層、返回紀錄、路徑列、檔名篩選、日期區分篩選與照片屏蔽。"""
+from __future__ import annotations
+
+from collections import Counter
 import os
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -12,22 +17,23 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QStyle,
     QVBoxLayout,
 )
 
 from .config import COLOR_TEXT, COLOR_TEXT_MUTED, COLOR_USED_FILE, IMAGE_EXTS, IS_WIN
-from .utils import list_drives, natural_key, stem
+from .utils import list_drives, natural_key, photo_date_str, stem
 
 
-def _make_photo_icon(used: bool) -> QIcon:
-    """繪製乾淨的小圖示，避免不同作業系統字型缺字或 emoji 跑版。"""
+def _make_photo_icon(state: str) -> QIcon:
+    """繪製乾淨的小圖示（unused / used / hidden），避免字型缺字或 emoji 跑版。"""
     pm = QPixmap(16, 16)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    if used:
+    if state == "used":
         p.setBrush(QColor("#059669"))
         p.setPen(Qt.NoPen)
         p.drawEllipse(1, 1, 14, 14)
@@ -35,6 +41,12 @@ def _make_photo_icon(used: bool) -> QIcon:
         p.setPen(pen)
         p.drawLine(4, 8, 7, 11)
         p.drawLine(7, 11, 12, 5)
+    elif state == "hidden":
+        p.setBrush(QColor("#E2E8F0"))
+        p.setPen(QPen(QColor("#94A3B8"), 1.2))
+        p.drawEllipse(1, 1, 14, 14)
+        p.setPen(QPen(QColor("#64748B"), 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(4, 12, 12, 4)
     else:
         p.setBrush(QColor("#EFF6FF"))
         p.setPen(QPen(QColor("#94A3B8"), 1.2))
@@ -51,6 +63,17 @@ def _make_photo_icon(used: bool) -> QIcon:
     return QIcon(pm)
 
 
+class _StayOpenMenu(QMenu):
+    """點擊可勾選項目時不關閉選單，方便一次勾選／取消多個日期。"""
+
+    def mouseReleaseEvent(self, event):
+        action = self.activeAction()
+        if action and action.isEnabled() and action.isCheckable():
+            action.trigger()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class FileBrowser(QFrame):
     image_changed = Signal(object, str)  # (path or None, message)
     status_message = Signal(str, bool)   # (message, is_error)
@@ -58,16 +81,26 @@ class FileBrowser(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("PanelCard")
-        self.cwd = None          # 目前資料夾；"" 代表磁碟清單 (Windows)
-        self.history = []        # 瀏覽歷史，支援返回上一個位置
-        self.entries = []        # [(kind, path)] kind in ("up", "dir", "img")
-        self.images = []         # 目前資料夾所有圖片 (完整路徑)
-        self.index = -1          # 目前圖片索引
-        self._img_offset = 0
-        self.used = {}           # {stem: ["第2列遠", ...]}
+        self.cwd = None                # 目前資料夾；"" 代表磁碟清單 (Windows)
+        self.history = []              # 瀏覽歷史，支援返回上一個位置
+        self.entries = []              # [(kind, path)] kind in ("up", "dir", "img")
+        self._all_dirs: list[str] = []
+        self._all_images: list[str] = []
+        self._image_dates: dict[str, str] = {}   # {path: "YYYY-MM-DD"}
+        self._date_counts: list[tuple[str, int]] = []  # [("YYYY-MM-DD", count), ...] 新到舊
+        self._selected_dates: set[str] | None = None   # None = 全部日期
+        self._hide_used = False
+        self._show_hidden = False
+        self._hidden_by_folder: dict[str, set[str]] = {}  # {norm_folder: {basename, ...}}
 
-        self._icon_unused = _make_photo_icon(False)
-        self._icon_used = _make_photo_icon(True)
+        self.images = []               # 篩選／屏蔽後顯示中的圖片 (完整路徑)
+        self.index = -1                # 目前圖片索引
+        self._img_offset = 0
+        self.used = {}                 # {stem: ["第2列遠", ...]}
+
+        self._icon_unused = _make_photo_icon("unused")
+        self._icon_used = _make_photo_icon("used")
+        self._icon_hidden = _make_photo_icon("hidden")
         self._icon_dir = self.style().standardIcon(QStyle.SP_DirIcon)
         self._icon_up = self.style().standardIcon(QStyle.SP_FileDialogToParent)
         self._icon_drive = self.style().standardIcon(QStyle.SP_DriveHDIcon)
@@ -79,7 +112,7 @@ class FileBrowser(QFrame):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
 
-        # 第一列：導覽按鈕
+        # 1. 導覽按鈕列
         nav = QHBoxLayout()
         nav.setSpacing(4)
 
@@ -119,36 +152,99 @@ class FileBrowser(QFrame):
 
         lay.addLayout(nav)
 
-        # 路徑列
+        # 2. 路徑列
         self.path_edit = QLineEdit()
         self.path_edit.setPlaceholderText("貼上資料夾路徑後按 Enter…")
         self.path_edit.setToolTip("目前位置（按 Ctrl+L 聚焦，可貼上路徑後按 Enter 切換）")
         self.path_edit.returnPressed.connect(self._on_path_entered)
         lay.addWidget(self.path_edit)
 
-        # 篩選列
+        # 3. 檔名篩選列
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("篩選檔名… (Ctrl+F)")
         self.filter_edit.setClearButtonEnabled(True)
-        self.filter_edit.textChanged.connect(lambda _: self.refresh(keep=True))
+        self.filter_edit.textChanged.connect(lambda _: self._rebuild_list(keep=True))
         self.filter_edit.returnPressed.connect(self.focus_list)
         lay.addWidget(self.filter_edit)
 
-        # 檔案清單
+        # 4. 日期區分篩選列（快速單選下拉 + 多選日期勾選）
+        date_row = QHBoxLayout()
+        date_row.setSpacing(4)
+
+        self.date_combo = QComboBox()
+        self.date_combo.setToolTip("依照片拍攝日期（無 EXIF 則依檔案修改日期）篩選照片")
+        self.date_combo.setFocusPolicy(Qt.NoFocus)
+        self.date_combo.activated.connect(self._on_date_combo_activated)
+        date_row.addWidget(self.date_combo, 1)
+
+        self.date_multi_btn = QPushButton("多選")
+        self.date_multi_btn.setProperty("variant", "subtle")
+        self.date_multi_btn.setToolTip("勾選多個日期顯示，或屏蔽特定日期的照片")
+        self.date_multi_btn.setFocusPolicy(Qt.NoFocus)
+        self.date_multi_btn.clicked.connect(self._open_multi_date_menu)
+        date_row.addWidget(self.date_multi_btn)
+
+        lay.addLayout(date_row)
+
+        # 5. 屏蔽控制列（隱藏已用 + 已屏蔽照片管理）
+        mask_row = QHBoxLayout()
+        mask_row.setContentsMargins(2, 0, 2, 0)
+        mask_row.setSpacing(6)
+
+        self.chk_hide_used = QCheckBox("隱藏已用")
+        self.chk_hide_used.setToolTip("屏蔽已填入 Excel 的照片，只看尚未使用的照片")
+        self.chk_hide_used.setFocusPolicy(Qt.NoFocus)
+        self.chk_hide_used.toggled.connect(self._on_hide_used_toggled)
+        mask_row.addWidget(self.chk_hide_used)
+
+        mask_row.addStretch(1)
+
+        self.hidden_btn = QPushButton("已屏蔽 0 ▾")
+        self.hidden_btn.setProperty("variant", "seg")
+        self.hidden_btn.setToolTip("管理手動屏蔽的照片（按 H 或右鍵可屏蔽不需要看的照片，不會刪檔）")
+        self.hidden_btn.setFocusPolicy(Qt.NoFocus)
+        self.hidden_btn.clicked.connect(self._open_hidden_menu)
+        self.hidden_btn.hide()
+        mask_row.addWidget(self.hidden_btn)
+
+        lay.addLayout(mask_row)
+
+        # 6. 檔案清單
         self.list_widget = QListWidget()
         self.list_widget.setObjectName("FileList")
         self.list_widget.setIconSize(QSize(16, 16))
         self.list_widget.setUniformItemSizes(True)
         self.list_widget.setTextElideMode(Qt.ElideMiddle)
+        self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self._on_list_context_menu)
         self.list_widget.currentRowChanged.connect(self._on_row_changed)
         self.list_widget.itemActivated.connect(self._on_item_activated)
         lay.addWidget(self.list_widget, 1)
 
-        # 精簡底部統計列
+        # 7. 精簡底部統計列
         self.count_label = QLabel("")
         self.count_label.setObjectName("MutedLabel")
         self.count_label.setContentsMargins(4, 2, 4, 0)
         lay.addWidget(self.count_label)
+
+    # -- 屏蔽紀錄存取（可跨次開啟記憶） ------------------------------------
+    def _folder_key(self) -> str:
+        return os.path.normcase(os.path.abspath(self.cwd)) if self.cwd else ""
+
+    def _current_hidden_set(self) -> set[str]:
+        k = self._folder_key()
+        return self._hidden_by_folder.get(k, set()) if k else set()
+
+    def set_hidden_map(self, data: dict):
+        self._hidden_by_folder = {}
+        if isinstance(data, dict):
+            for folder, names in data.items():
+                if isinstance(names, list) and names:
+                    key = os.path.normcase(os.path.abspath(folder))
+                    self._hidden_by_folder[key] = {str(n) for n in names}
+
+    def get_hidden_map(self) -> dict[str, list[str]]:
+        return {k: sorted(v) for k, v in self._hidden_by_folder.items() if v}
 
     # -- 焦點輔助 ---------------------------------------------------------
     def focus_list(self):
@@ -188,6 +284,8 @@ class FileBrowser(QFrame):
                 del self.history[:-30]
                 self.back_btn.setEnabled(bool(self.history))
             self.cwd = new
+            self._selected_dates = None  # 切換資料夾時重設日期篩選
+            self._show_hidden = False
             self.filter_edit.blockSignals(True)
             self.filter_edit.clear()
             self.filter_edit.blockSignals(False)
@@ -226,8 +324,8 @@ class FileBrowser(QFrame):
 
     def _scan(self):
         if self.cwd == "":
-            return list_drives(), []
-        dirs, imgs = [], []
+            return list_drives(), [], {}
+        dirs, imgs, dates = [], [], {}
         with os.scandir(self.cwd) as it:
             for e in it:
                 if e.name.startswith((".", "~$")):
@@ -237,26 +335,227 @@ class FileBrowser(QFrame):
                         dirs.append(e.path)
                     elif os.path.splitext(e.name)[1].lower() in IMAGE_EXTS:
                         imgs.append(e.path)
+                        dates[e.path] = photo_date_str(e.path, e.stat())
                 except OSError:
                     pass
-        return dirs, imgs
+        dirs.sort(key=lambda p: natural_key(os.path.basename(p) or p))
+        imgs.sort(key=lambda p: natural_key(os.path.basename(p)))
+        return dirs, imgs, dates
 
     def refresh(self, keep=False, select=None):
+        """重新掃描資料夾檔案與日期，並重建清單。"""
         if self.cwd is None:
             return
-        prev = self.current_path() if keep else None
         try:
-            dirs, imgs = self._scan()
+            dirs, imgs, dates = self._scan()
         except OSError as exc:
             self.status_message.emit(f"無法讀取資料夾：{exc}", True)
             return
 
+        self._all_dirs = dirs
+        self._all_images = imgs
+        self._image_dates = dates
+
+        counts = Counter(dates.values())
+        self._date_counts = sorted(counts.items(), key=lambda kv: kv[0], reverse=True)
+        # 若原本選取的日期已不存在於新掃描結果，清回全部
+        if self._selected_dates is not None:
+            valid = {d for d, _ in self._date_counts}
+            self._selected_dates = self._selected_dates & valid
+            if not self._selected_dates or len(self._selected_dates) == len(valid):
+                self._selected_dates = None
+
+        self._sync_date_combo()
+        self._rebuild_list(keep=keep, select=select)
+
+    # -- 日期篩選與多選選單 -----------------------------------------------
+    def _sync_date_combo(self):
+        cb = self.date_combo
+        cb.blockSignals(True)
+        cb.clear()
+        total = len(self._all_images)
+        if not self._date_counts:
+            cb.addItem("無日期資料", "all")
+            cb.setEnabled(False)
+            self.date_multi_btn.setEnabled(False)
+            cb.blockSignals(False)
+            return
+
+        cb.setEnabled(True)
+        self.date_multi_btn.setEnabled(len(self._date_counts) > 1)
+
+        if self._selected_dates and len(self._selected_dates) > 1:
+            sel_cnt = sum(c for d, c in self._date_counts if d in self._selected_dates)
+            cb.addItem(f"已選 {len(self._selected_dates)} 個日期 ({sel_cnt})", "multi")
+
+        cb.addItem(f"全部日期 ({total})", "all")
+        for d, cnt in self._date_counts:
+            cb.addItem(f"{d} ({cnt})", d)
+
+        if self._selected_dates is None:
+            idx = cb.findData("all")
+        elif len(self._selected_dates) == 1:
+            only = next(iter(self._selected_dates))
+            idx = cb.findData(only)
+        else:
+            idx = cb.findData("multi")
+        cb.setCurrentIndex(max(0, idx))
+        cb.blockSignals(False)
+
+    def _on_date_combo_activated(self, idx: int):
+        data = self.date_combo.itemData(idx)
+        if data == "all":
+            self._selected_dates = None
+            self._sync_date_combo()
+            self._rebuild_list(keep=True)
+            self.status_message.emit("已顯示全部日期的照片", False)
+        elif data == "multi":
+            self._open_multi_date_menu()
+        elif isinstance(data, str):
+            self._selected_dates = {data}
+            self._sync_date_combo()
+            self._rebuild_list(keep=True)
+            self.status_message.emit(f"已篩選日期：{data}（共 {len(self.images)} 張）", False)
+
+    def _open_multi_date_menu(self):
+        if not self._date_counts:
+            return
+        menu = _StayOpenMenu(self)
+        all_dates = {d for d, _ in self._date_counts}
+        active = set(all_dates) if self._selected_dates is None else set(self._selected_dates)
+
+        act_all = menu.addAction(f"顯示全部日期 ({len(self._all_images)} 張)")
+        act_all.triggered.connect(self.show_all_dates)
+        cur_d = self.current_date()
+        if cur_d:
+            act_cur = menu.addAction(f"只顯示目前照片日期 ({cur_d})")
+            act_cur.triggered.connect(lambda: self.only_date(cur_d))
+        menu.addSeparator()
+
+        date_actions = {}
+        for d, cnt in self._date_counts:
+            act = menu.addAction(f"{d}   ({cnt} 張)")
+            act.setCheckable(True)
+            act.setChecked(d in active)
+            date_actions[d] = act
+
+        def on_toggle(date_key: str):
+            chosen = {d for d, a in date_actions.items() if a.isChecked()}
+            if not chosen or chosen == all_dates:
+                self._selected_dates = None
+            else:
+                self._selected_dates = chosen
+            self._sync_date_combo()
+            self._rebuild_list(keep=True)
+
+        for d, act in date_actions.items():
+            act.triggered.connect(lambda _=False, dk=d: on_toggle(dk))
+
+        menu.exec(self.date_multi_btn.mapToGlobal(self.date_multi_btn.rect().bottomLeft()))
+
+    def show_all_dates(self):
+        self._selected_dates = None
+        self._sync_date_combo()
+        self._rebuild_list(keep=True)
+        self.status_message.emit("已顯示全部日期的照片", False)
+
+    def only_date(self, date_str: str):
+        if not date_str:
+            return
+        self._selected_dates = {date_str}
+        self._sync_date_combo()
+        self._rebuild_list(keep=True)
+        self.status_message.emit(f"只顯示 {date_str} 的照片（共 {len(self.images)} 張）", False)
+
+    def exclude_date(self, date_str: str):
+        if not date_str or not self._date_counts:
+            return
+        all_dates = {d for d, _ in self._date_counts}
+        active = set(all_dates) if self._selected_dates is None else set(self._selected_dates)
+        active.discard(date_str)
+        if not active:
+            self.status_message.emit("無法屏蔽所有日期（至少保留一個日期）", True)
+            return
+        self._selected_dates = active if active != all_dates else None
+        self._sync_date_combo()
+        self._rebuild_list(keep=True)
+        self.status_message.emit(f"已屏蔽 {date_str} 的照片（剩餘 {len(self.images)} 張）", False)
+
+    # -- 手動照片屏蔽與隱藏已用 -------------------------------------------
+    def _on_hide_used_toggled(self, checked: bool):
+        self._hide_used = bool(checked)
+        self._rebuild_list(keep=True)
+
+    def _open_hidden_menu(self):
+        hidden = self._current_hidden_set()
+        menu = QMenu(self)
+        act_show = menu.addAction("暫時顯示已屏蔽的照片（灰字刪除線）")
+        act_show.setCheckable(True)
+        act_show.setChecked(self._show_hidden)
+        act_show.triggered.connect(self._toggle_show_hidden)
+        menu.addSeparator()
+        act_clear = menu.addAction(f"取消本資料夾全部屏蔽 ({len(hidden)} 張)")
+        act_clear.triggered.connect(self.unhide_all)
+        menu.exec(self.hidden_btn.mapToGlobal(self.hidden_btn.rect().bottomLeft()))
+
+    def _toggle_show_hidden(self, checked: bool):
+        self._show_hidden = bool(checked)
+        self._rebuild_list(keep=True)
+
+    def hide_current_image(self):
+        """屏蔽（或取消屏蔽）目前檢視中的照片，並平順跳到下一張。"""
+        p = self.current_path()
+        if not p:
+            self.status_message.emit("目前沒有可屏蔽的照片", True)
+            return
+        self.toggle_hide_path(p)
+
+    def toggle_hide_path(self, path: str):
+        k = self._folder_key()
+        if not k or not path:
+            return
+        base = os.path.basename(path)
+        s = self._hidden_by_folder.setdefault(k, set())
+        keep_idx = self.index
+        if base in s:
+            s.remove(base)
+            msg = f"已取消屏蔽 {base}"
+        else:
+            s.add(base)
+            msg = f"已屏蔽 {base}（未刪除原檔，可於左側「已屏蔽」還原）"
+        self._rebuild_list(keep=False, keep_index=keep_idx)
+        self.status_message.emit(msg, False)
+
+    def unhide_all(self):
+        k = self._folder_key()
+        if k and k in self._hidden_by_folder:
+            cnt = len(self._hidden_by_folder[k])
+            self._hidden_by_folder.pop(k, None)
+            self._show_hidden = False
+            self._rebuild_list(keep=True)
+            self.status_message.emit(f"已取消屏蔽本資料夾共 {cnt} 張照片", False)
+
+    # -- 清單重建（套用檔名 / 日期 / 已用 / 手動屏蔽） --------------------
+    def _rebuild_list(self, keep=False, select=None, keep_index: int | None = None):
+        if self.cwd is None:
+            return
+        prev = self.current_path() if keep else None
         flt = self.filter_edit.text().strip().lower()
-        if flt:
-            dirs = [d for d in dirs if flt in os.path.basename(d).lower()]
-            imgs = [p for p in imgs if flt in os.path.basename(p).lower()]
-        dirs.sort(key=lambda p: natural_key(os.path.basename(p) or p))
-        imgs.sort(key=lambda p: natural_key(os.path.basename(p)))
+        hidden_set = self._current_hidden_set()
+
+        dirs = [d for d in self._all_dirs if not flt or flt in os.path.basename(d).lower()]
+        imgs = []
+        for p in self._all_images:
+            base = os.path.basename(p)
+            if flt and flt not in base.lower():
+                continue
+            if self._selected_dates is not None and self._image_dates.get(p) not in self._selected_dates:
+                continue
+            if self._hide_used and stem(p) in self.used:
+                continue
+            if not self._show_hidden and base in hidden_set:
+                continue
+            imgs.append(p)
 
         lw = self.list_widget
         lw.blockSignals(True)
@@ -282,15 +581,27 @@ class FileBrowser(QFrame):
         for p in imgs:
             self.entries.append(("img", p))
             item = QListWidgetItem(os.path.basename(p))
-            item.setToolTip(os.path.basename(p))
             lw.addItem(item)
 
-        self._apply_used_style()
+        self._apply_item_styles()
         lw.blockSignals(False)
 
+        # 更新「已屏蔽 N ▾」按鈕顯示
+        hidden_in_dir = sum(1 for p in self._all_images if os.path.basename(p) in hidden_set)
+        if hidden_in_dir > 0:
+            prefix = "顯示已屏蔽" if self._show_hidden else "已屏蔽"
+            self.hidden_btn.setText(f"{prefix} {hidden_in_dir} ▾")
+            self.hidden_btn.show()
+        else:
+            self._show_hidden = False
+            self.hidden_btn.hide()
+
+        # 決定選取列
         target = None
         if prev in imgs:
             target = self._img_offset + imgs.index(prev)
+        elif keep_index is not None and imgs:
+            target = self._img_offset + max(0, min(keep_index, len(imgs) - 1))
         elif select:
             key = os.path.normcase(os.path.abspath(select))
             target = next(
@@ -304,15 +615,68 @@ class FileBrowser(QFrame):
         self.index = -1
         if self.entries and 0 <= target < len(self.entries):
             self._select_entry(target)
+            if not imgs:
+                self._emit_empty_reason()
         else:
-            self.image_changed.emit(None, "此資料夾沒有照片")
+            self._emit_empty_reason()
+
+    def _emit_empty_reason(self):
+        if not self._all_images:
+            self.image_changed.emit(None, "此資料夾沒有照片\n雙擊或按 Enter 進入資料夾，按 Backspace 返回上一層")
+        else:
+            self.image_changed.emit(None, "目前日期或屏蔽條件下沒有可顯示的照片\n請切換上方日期篩選或取消屏蔽")
 
     def _update_count(self):
         n_dirs = sum(1 for k, _ in self.entries if k == "dir")
-        n_imgs = len(self.images)
-        n_used = sum(1 for p in self.images if stem(p) in self.used)
-        used_txt = f" · 已用 {n_used}" if n_used else ""
-        self.count_label.setText(f"資料夾 {n_dirs} · 照片 {n_imgs}{used_txt}")
+        n_vis = len(self.images)
+        n_all = len(self._all_images)
+        n_used = sum(1 for p in self._all_images if stem(p) in self.used)
+        parts = []
+        if n_dirs:
+            parts.append(f"資料夾 {n_dirs}")
+        parts.append(f"照片 {n_vis}/{n_all}" if n_vis != n_all else f"照片 {n_all}")
+        if n_used:
+            parts.append(f"已用 {n_used}")
+        self.count_label.setText(" · ".join(parts))
+
+    # -- 右鍵清單選單 -----------------------------------------------------
+    def _on_list_context_menu(self, pos):
+        item = self.list_widget.itemAt(pos)
+        if item is None:
+            return
+        row = self.list_widget.row(item)
+        if not (0 <= row < len(self.entries)):
+            return
+        kind, path = self.entries[row]
+        if kind != "img":
+            return
+
+        self._select_entry(row)
+        base = os.path.basename(path)
+        d_str = self._image_dates.get(path, "")
+        is_hidden = base in self._current_hidden_set()
+
+        menu = QMenu(self)
+        act_hide = menu.addAction(f"{'取消屏蔽' if is_hidden else '屏蔽'}此照片 (H)")
+        act_hide.triggered.connect(lambda: self.toggle_hide_path(path))
+
+        if d_str:
+            menu.addSeparator()
+            act_only = menu.addAction(f"只顯示 {d_str} 的照片")
+            act_only.triggered.connect(lambda: self.only_date(d_str))
+            act_excl = menu.addAction(f"屏蔽 {d_str} 的所有照片")
+            act_excl.triggered.connect(lambda: self.exclude_date(d_str))
+
+        if self._selected_dates is not None or self._current_hidden_set():
+            menu.addSeparator()
+            if self._selected_dates is not None:
+                act_all = menu.addAction("顯示全部日期")
+                act_all.triggered.connect(self.show_all_dates)
+            if self._current_hidden_set():
+                act_unhide = menu.addAction("取消本資料夾全部屏蔽")
+                act_unhide.triggered.connect(self.unhide_all)
+
+        menu.exec(self.list_widget.viewport().mapToGlobal(pos))
 
     # -- 選取與切換 -------------------------------------------------------
     def _select_entry(self, row: int):
@@ -334,7 +698,7 @@ class FileBrowser(QFrame):
                 self.image_changed.emit(path, "")
         elif not self.images:
             self.index = -1
-            self.image_changed.emit(None, "此資料夾沒有照片\n雙擊或按 Enter 進入資料夾，按 Backspace 返回上一層")
+            self._emit_empty_reason()
 
     def _on_item_activated(self, item: QListWidgetItem):
         row = self.list_widget.row(item)
@@ -373,37 +737,64 @@ class FileBrowser(QFrame):
         p = self.current_path()
         return stem(p) if p else None
 
+    def current_date(self) -> str:
+        p = self.current_path()
+        return self._image_dates.get(p, "") if p else ""
+
     def neighbor_path(self, step: int = 1):
         i = self.index + step
         return self.images[i] if 0 <= self.index and 0 <= i < len(self.images) else None
 
     def find(self, name: str) -> int:
-        """依名稱(不含副檔名)找圖片索引，找不到回傳 -1。"""
+        """依名稱(不含副檔名)在目前顯示清單中找圖片索引，找不到回傳 -1。"""
         for i, p in enumerate(self.images):
             if stem(p) == name:
                 return i
         return -1
 
-    # -- 已使用標記 -------------------------------------------------------
+    def exists_in_folder(self, name: str) -> bool:
+        """依名稱(不含副檔名)判斷資料夾內是否存在此照片（含被篩選／隱藏者）。"""
+        return any(stem(p) == name for p in self._all_images)
+
+    # -- 已使用與屏蔽樣式 -------------------------------------------------
     def set_used(self, used_map: dict):
         self.used = dict(used_map or {})
-        self._apply_used_style()
+        if self._hide_used:
+            self._rebuild_list(keep=True)
+        else:
+            self._apply_item_styles()
 
-    def _apply_used_style(self):
+    def _apply_item_styles(self):
+        hidden_set = self._current_hidden_set()
         for i, (kind, path) in enumerate(self.entries):
             if kind != "img":
                 continue
             item = self.list_widget.item(i)
             if item is None:
                 continue
+            base = os.path.basename(path)
             name = stem(path)
+            d_str = self._image_dates.get(path, "")
             refs = self.used.get(name)
-            if refs:
+            is_hidden = base in hidden_set
+
+            f = QFont()
+            f.setStrikeOut(is_hidden)
+            item.setFont(f)
+
+            tip_lines = [base]
+            if d_str:
+                tip_lines.append(f"日期：{d_str}")
+            if is_hidden:
+                item.setIcon(self._icon_hidden)
+                item.setForeground(QColor("#94A3B8"))
+                tip_lines.append("已屏蔽（右鍵或按 H 取消屏蔽）")
+            elif refs:
                 item.setIcon(self._icon_used)
                 item.setForeground(QColor(COLOR_USED_FILE))
-                item.setToolTip(f"{os.path.basename(path)}\n✓ 已用於：{'、'.join(refs)}")
+                tip_lines.append(f"✓ 已用於：{'、'.join(refs)}")
             else:
                 item.setIcon(self._icon_unused)
                 item.setForeground(QColor(COLOR_TEXT))
-                item.setToolTip(os.path.basename(path))
+            item.setToolTip("\n".join(tip_lines))
         self._update_count()

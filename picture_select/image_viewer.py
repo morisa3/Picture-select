@@ -144,6 +144,7 @@ class _PhotoGraphicsView(QGraphicsView):
 class ImageViewer(QFrame):
     prev_requested = Signal()
     next_requested = Signal()
+    hide_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -171,6 +172,14 @@ class ImageViewer(QFrame):
         self.name_label.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
         hlay.addWidget(self.name_label)
 
+        self.date_label = QLabel("")
+        self.date_label.setStyleSheet(
+            "background-color: #F1F5F9; color: #475569; border-radius: 9px; "
+            "padding: 1px 7px; font-size: 11px; font-weight: 600;"
+        )
+        self.date_label.hide()
+        hlay.addWidget(self.date_label)
+
         self.index_label = QLabel("")
         self.index_label.setObjectName("MutedLabel")
         hlay.addWidget(self.index_label)
@@ -182,7 +191,7 @@ class ImageViewer(QFrame):
 
         hlay.addStretch(1)
 
-        # 縮放與翻頁控制
+        # 縮放、屏蔽與翻頁控制
         def add_tool_btn(text, tip, slot, width=None):
             b = QPushButton(text)
             b.setProperty("variant", "icon")
@@ -193,6 +202,15 @@ class ImageViewer(QFrame):
             b.clicked.connect(slot)
             hlay.addWidget(b)
             return b
+
+        self.hide_btn = add_tool_btn("屏蔽", "屏蔽此照片不再顯示 (H)，不會刪除原檔", self.hide_requested.emit)
+        self.hide_btn.setEnabled(False)
+
+        sep0 = QFrame()
+        sep0.setFrameShape(QFrame.VLine)
+        sep0.setStyleSheet("color: #DCE2EA;")
+        sep0.setFixedHeight(18)
+        hlay.addWidget(sep0)
 
         add_tool_btn("−", "縮小 (-)", lambda: self.zoom_by(1 / 1.25), 28)
         self.zoom_btn = add_tool_btn("100%", "切換 100% 原寸 / 符合視窗 (雙擊圖片)", self.toggle_actual)
@@ -223,14 +241,29 @@ class ImageViewer(QFrame):
             self.zoom_btn.setText(f"{scale * 100:.0f}%")
 
     # -- 資訊列更新 -------------------------------------------------------
-    def set_meta(self, filename: str | None, index: int, total: int, used_refs: list[str] | None = None):
+    def set_meta(
+        self,
+        filename: str | None,
+        index: int,
+        total: int,
+        used_refs: list[str] | None = None,
+        date_str: str = "",
+    ):
         if not filename:
             self.name_label.setText("未選擇照片")
+            self.date_label.hide()
             self.index_label.setText("")
             self.used_badge.hide()
+            self.hide_btn.setEnabled(False)
             return
         self.name_label.setText(filename)
+        if date_str:
+            self.date_label.setText(date_str)
+            self.date_label.show()
+        else:
+            self.date_label.hide()
         self.index_label.setText(f"{index + 1} / {total}")
+        self.hide_btn.setEnabled(True)
         if used_refs:
             self.used_badge.setText("✓ 已用於 " + "、".join(used_refs))
             self.used_badge.show()

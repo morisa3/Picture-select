@@ -148,9 +148,11 @@ class MainWindow(QMainWindow):
 
         self.browser.image_changed.connect(self._on_image_change)
         self.browser.status_message.connect(lambda m, err: self.set_status(m, error=err))
+        self.browser.set_hidden_map(self.cfg.get("hidden_photos", {}))
 
         self.viewer.prev_requested.connect(self.browser.prev_image)
         self.viewer.next_requested.connect(self.browser.next_image)
+        self.viewer.hide_requested.connect(self.browser.hide_current_image)
 
         self.table.row_changed.connect(self._on_row_change)
         self.table.lock_column_requested.connect(self._on_lock_column_requested)
@@ -233,7 +235,7 @@ class MainWindow(QMainWindow):
     def _update_image_info(self):
         name = self.browser.current_name()
         if name is None:
-            self.viewer.set_meta(None, 0, 0, None)
+            self.viewer.set_meta(None, 0, 0, None, "")
             self.ops.show_preview_names(None, None, None)
             return
         b = self.browser
@@ -242,9 +244,10 @@ class MainWindow(QMainWindow):
             b.index,
             len(b.images),
             self.used.get(name),
+            date_str=b.current_date(),
         )
         nxt = shift_number(name, self.offset)
-        self.ops.show_preview_names(name, nxt, None if nxt is None else b.find(nxt) >= 0)
+        self.ops.show_preview_names(name, nxt, None if nxt is None else b.exists_in_folder(nxt))
 
     # ================================================================ Excel 載入與設定
     def open_excel(self, path=None, sheet=None):
@@ -417,7 +420,7 @@ class MainWindow(QMainWindow):
         idx = self.browser.find(nxt)
         cur = self.browser.index
         step = (idx - cur + 1) if idx > cur else 1
-        warn = idx < 0
+        warn = not self.browser.exists_in_folder(nxt)
         self._write(
             [(r, self.far, name), (r, self.near, nxt)],
             f"第 {r} 列 缺失 → 遠照 {name}，近照 {nxt}"
@@ -462,7 +465,7 @@ class MainWindow(QMainWindow):
         if nxt is None:
             self.set_status("遠照值沒有數字，無法產生連號", error=True)
             return
-        warn = self.browser.find(nxt) < 0
+        warn = not self.browser.exists_in_folder(nxt)
         self._write(
             [(r, self.near, nxt)],
             f"第 {r} 列 近照 ← 連號 {nxt}" + ("  ⚠ 資料夾中找不到此檔案" if warn else ""),
@@ -753,6 +756,7 @@ class MainWindow(QMainWindow):
             near_col=get_column_letter(self.near),
             offset=self.offset,
             show_cols=self.show_cols_spec,
+            hidden_photos=self.browser.get_hidden_map(),
             **self.opts,
         )
         c.save()

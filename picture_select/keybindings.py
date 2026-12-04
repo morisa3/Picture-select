@@ -109,6 +109,7 @@ class ShortcutFilter(QObject):
             Qt.Key_Home: b.first_image,
             Qt.Key_End: b.last_image,
             Qt.Key_Backspace: b.go_up,
+            Qt.Key_H: b.hide_current_image,
             Qt.Key_Space: self.win.act_defect,
             Qt.Key_G: self.win.act_good,
             Qt.Key_F: self.win.act_far,
